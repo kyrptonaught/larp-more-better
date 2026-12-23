@@ -16,12 +16,17 @@ RWTexture2D<float4> out_texture : register(u0);
 static const float CAS_FP16_MAX = 65504.0f;
 static const float CAS_HDR_U_MAX = 0.9961081f; // sqrt(65504) / (1 + sqrt(65504))
 
+bool CasIsFinite(float v)
+{
+    return (asuint(v) & 0x7F800000u) != 0x7F800000u;
+}
+
 float3 CasSanitizeSdr(float3 c)
 {
     float3 finite_c = float3(
-        isfinite(c.x) ? c.x : 0.0f,
-        isfinite(c.y) ? c.y : 0.0f,
-        isfinite(c.z) ? c.z : 0.0f
+        CasIsFinite(c.x) ? c.x : 0.0f,
+        CasIsFinite(c.y) ? c.y : 0.0f,
+        CasIsFinite(c.z) ? c.z : 0.0f
     );
     return saturate(finite_c);
 }
@@ -29,9 +34,9 @@ float3 CasSanitizeSdr(float3 c)
 float3 CasSanitizeHdr(float3 c)
 {
     return float3(
-        isfinite(c.x) ? clamp(c.x, 0.0f, CAS_FP16_MAX) : 0.0f,
-        isfinite(c.y) ? clamp(c.y, 0.0f, CAS_FP16_MAX) : 0.0f,
-        isfinite(c.z) ? clamp(c.z, 0.0f, CAS_FP16_MAX) : 0.0f
+        CasIsFinite(c.x) ? clamp(c.x, 0.0f, CAS_FP16_MAX) : 0.0f,
+        CasIsFinite(c.y) ? clamp(c.y, 0.0f, CAS_FP16_MAX) : 0.0f,
+        CasIsFinite(c.z) ? clamp(c.z, 0.0f, CAS_FP16_MAX) : 0.0f
     );
 }
 

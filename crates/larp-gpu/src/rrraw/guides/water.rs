@@ -7,14 +7,14 @@ use crate::host::HostList;
 
 use super::super::distance::depth_view;
 use super::super::energy::{
-    ComputePass, Constants, OutputState, Prepared, ReadView, cached_pass, check_extent, groups,
-    texture_desc, validate_slice,
+    ComputePass, Constants, OutputState, Prepared, ReadView, RootLayout, cached_pass, check_extent,
+    groups, texture_desc, validate_slice,
 };
 use super::super::hit::Camera;
 use super::{SURFACE, Targets, ray_views, view_words};
 
 pub(crate) const BIAS_AT: u32 = 0x264;
-const ROOT: &str = "RootConstants(num32BitConstants=18, b0), DescriptorTable(SRV(t0, numDescriptors=6), UAV(u0, numDescriptors=3))";
+const ROOT: RootLayout = RootLayout::new(18, 6, 3);
 static PASS: OnceLock<Result<ComputePass, &'static str>> = OnceLock::new();
 
 pub(crate) struct Inputs<'a> {
@@ -141,7 +141,6 @@ bool water_traced(uint2 p) {
     return word != 0xffffffffu && (word & 0x20000000u) == 0u;
 }
 
-[RootSignature(RS)]
 [numthreads(8, 8, 1)]
 void main(uint3 id : SV_DispatchThreadID) {
     if (any(id.xy >= size)) return;
@@ -152,7 +151,7 @@ void main(uint3 id : SV_DispatchThreadID) {
     uint3 b = uint3(round(saturate(water.rgb) * 255.0));
     float3 n = unpack_normal(b.x | (b.y << 8u) | (b.z << 16u), false);
     float bias = asfloat((flags & 1u) != 0u ? frame_in.Load(rough_bias_bits) : rough_bias_bits);
-    bias = isfinite(bias) ? bias : 0.0;
+    bias = larp_isfinite(bias) ? bias : 0.0;
     uint mask = uint(round(saturate(water.a) * 255.0)) & 63u;
     float roughness = saturate(float(mask) / 63.0 + bias);
     float2 ndc = (float2(id.xy) + 0.5) / float2(size) * float2(2.0, -2.0) + float2(-1.0, 1.0);
@@ -163,7 +162,7 @@ void main(uint3 id : SV_DispatchThreadID) {
     int stride = full ? 1 : 2;
     int2 center = int2(id.xy / stride);
     float distance = water_hit_in[center].x;
-    if (!water_traced(center) || !isfinite(distance) || distance == 0.0) {
+    if (!water_traced(center) || !larp_isfinite(distance) || distance == 0.0) {
         distance = 0.0;
         float best = 16.0;
         [loop]
@@ -173,7 +172,7 @@ void main(uint3 id : SV_DispatchThreadID) {
             if (any(tap < 0) || any(tap >= int2(grid))) continue;
             if (!water_traced(tap)) continue;
             float d = water_hit_in[tap].x;
-            if (!isfinite(d) || d == 0.0) continue;
+            if (!larp_isfinite(d) || d == 0.0) continue;
             int2 at = int2(id.xy) + neighbors[i] * stride;
             if (any(at < 0) || any(at >= int2(size)) || !water_surface(water_in[at])) continue;
             float separation = dot(float2(neighbors[i]), float2(neighbors[i]));
@@ -447,5 +446,10 @@ mod tests {
         assert!((0x37df..=0x37e0).contains(&card[11]), "{card:x?}");
         assert_eq!(decoded(&texels, None, -step), card);
         assert_ne!(card, plain);
+    }
+
+    #[test]
+    fn rrraw_water_shader_avoids_embedded_root_signature_and_isfinite_intrinsic() {
+        crate::rrraw::energy::tests::assert_wine_d3dcompiler_hlsl("rrraw::guides::water", SOURCE);
     }
 }

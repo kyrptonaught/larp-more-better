@@ -7,7 +7,7 @@ use crate::host::HostList;
 
 use super::super::distance::depth_view;
 use super::super::energy::{
-    ComputePass, OutputState, Prepared, ReadView, WriteView, cached_pass, check_extent,
+    ComputePass, OutputState, Prepared, ReadView, RootLayout, WriteView, cached_pass, check_extent,
     check_texture, groups, texture_desc,
 };
 use super::super::hit::Camera;
@@ -15,8 +15,7 @@ use super::{Target, glass::REFLECTOR_FORMAT};
 
 const FORMAT: DXGI_FORMAT = DXGI_FORMAT_R32G32_FLOAT;
 const NORMALS: DXGI_FORMAT = DXGI_FORMAT_R16G16B16A16_FLOAT;
-const ROOT: &str =
-    "RootConstants(num32BitConstants=40, b0), DescriptorTable(SRV(t0, numDescriptors=5), UAV(u0))";
+const ROOT: RootLayout = RootLayout::new(40, 5, 1);
 static PASS: OnceLock<Result<ComputePass, &'static str>> = OnceLock::new();
 static MOTION: Target = Target::new();
 
@@ -328,7 +327,6 @@ float neighbourhood_distance(uint2 texel, uint2 local, float hardware_depth, flo
     return count > 0 ? sum / count : distance;
 }
 
-[RootSignature(RS)]
 [numthreads(8, 8, 1)]
 void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint3 id : SV_DispatchThreadID) {
     uint flat = gtid.y * 8u + gtid.x;
@@ -497,5 +495,13 @@ mod tests {
         assert!((moved[2] - 0.125).abs() < 0.001 && moved[3].abs() < 0.001);
         assert_eq!(moved[4..], [0.25, -0.125]);
         assert_eq!(still[4..], moved[4..]);
+    }
+
+    #[test]
+    fn rrraw_specular_motion_shader_avoids_embedded_root_signature_and_isfinite_intrinsic() {
+        crate::rrraw::energy::tests::assert_wine_d3dcompiler_hlsl(
+            "rrraw::guides::specular_motion",
+            SOURCE,
+        );
     }
 }

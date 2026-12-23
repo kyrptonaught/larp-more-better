@@ -33,8 +33,6 @@ const READ: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATES(
     D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0 | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE.0,
 );
 
-const ROOT: &str = "RootConstants(num32BitConstants=20, b0), DescriptorTable(SRV(t0, numDescriptors=5), UAV(u0, numDescriptors=4))";
-
 const SOURCE: &str = r#"
 cbuffer Constants : register(b0)
 {
@@ -65,10 +63,20 @@ Texture2D<float4> hit_in : register(t3);
 Texture2D<float> depth_in : register(t4);
 RWTexture2D<float> hit_distance_out : register(u3);
 
+bool larp_isfinite(float v)
+{
+    return (asuint(v) & 0x7F800000u) != 0x7F800000u;
+}
+
+bool4 larp_isfinite4(float4 v)
+{
+    return (asuint(v) & 0x7F800000u) != 0x7F800000u;
+}
+
 float linear_depth(float d)
 {
     float rz = (flags & 2u) != 0u ? d : 1.0 - d;
-    if (!(rz > 1e-6) || !isfinite(rz))
+    if (!(rz > 1e-6) || !larp_isfinite(rz))
         return 0.0;
     return (near_plane * far_plane) / (near_plane + rz * (far_plane - near_plane));
 }
@@ -90,7 +98,7 @@ float3 oct24(float4 t)
 
 float valid_sample(float value, float fallback)
 {
-    return isfinite(value) && value >= 0.0 ? value : fallback;
+    return larp_isfinite(value) && value >= 0.0 ? value : fallback;
 }
 
 // Environment BRDF fit used by RR guide conversion. The input is
@@ -110,7 +118,6 @@ float3 environment_brdf(float3 f0, float alpha, float n_dot_v)
     return f0 * max(0.0, scale) + max(0.0, bias);
 }
 
-[RootSignature(LARP_RR_ROOT)]
 [numthreads(8, 8, 1)]
 void larp_rr_decode(uint3 id : SV_DispatchThreadID)
 {
@@ -134,7 +141,7 @@ void larp_rr_decode(uint3 id : SV_DispatchThreadID)
     }
     alb = float3(valid_sample(alb.x, 0.0), valid_sample(alb.y, 0.0), valid_sample(alb.z, 0.0));
     albedo_out[id.xy] = float4(alb, 1.0);
-    if (!all(isfinite(t)) || any(t < 0.0))
+    if (!all(larp_isfinite4(t)) || any(t < 0.0))
         t = float4(0.0, 0.0, 8.0 / 255.0, 128.0 / 255.0); // Rough surface, normal near +Z.
     float3 normal = oct24(t);
     float rough = saturate(1.0 - t.x); // Red holds smoothness.
@@ -142,7 +149,10 @@ void larp_rr_decode(uint3 id : SV_DispatchThreadID)
     s = saturate(float3(valid_sample(s.x, 0.0), valid_sample(s.y, 0.0), valid_sample(s.z, 0.0)));
     float3 squared = s * s;
     float3 f0 = squared * (2.0 - squared);
-    float2 ndc = ((float2(id.xy) + 0.5) / float2(width, height) * 2.0 - 1.0) * float2(1.0, -1.0);
+    float2 full_size = float2(float(width), float(height));
+    float2 hit_size = float2(float(hit_width), float(hit_height));
+    float2 uv_center = (float2(float(id.x), float(id.y)) + 0.5) / full_size;
+    float2 ndc = (uv_center * 2.0 - 1.0) * float2(1.0, -1.0);
     float3 ray = normalize(ndc.x / projection_x * camera_right + ndc.y / projection_y * camera_up + camera_forward);
     specular_out[id.xy] = float4(environment_brdf(f0, rough * rough, dot(normal, -ray)), 1.0);
 
@@ -154,14 +164,13 @@ void larp_rr_decode(uint3 id : SV_DispatchThreadID)
     //   1 = nearest: single active-guide sample, rough < 0.85, mapping `abs(raw) >= 9999.0` to `max_hit`.
     //   2 = legacy: prior 5x5 depth-only harmonic mean with rough < 0.48 -> 64.0 m.
     uint filter_mode = (flags >> 3u) & 3u;
-    float max_hit = (isfinite(far_plane) && far_plane > 1.0) ? min(far_plane, 1000.0) : 1000.0;
+    float max_hit = (larp_isfinite(far_plane) && far_plane > 1.0) ? min(far_plane, 1000.0) : 1000.0;
     float hit = (filter_mode == 2u) ? 64.0 : 0.0;
     if ((flags & 1u) != 0u && hit_width > 0u && hit_height > 0u)
     {
         int2 hit_max = int2(int(hit_width) - 1, int(hit_height) - 1);
         int2 full_max = int2(int(width) - 1, int(height) - 1);
-        float2 uv = (float2(id.xy) + 0.5) / float2(width, height);
-        int2 hc = clamp(int2(floor(uv * float2(hit_width, hit_height))), int2(0, 0), hit_max);
+        int2 hc = clamp(int2(floor(uv_center * hit_size)), int2(0, 0), hit_max);
         bool has_depth = (flags & 4u) != 0u;
         float zc = has_depth ? linear_depth(depth_in[id.xy]) : 0.0;
         float eps = zc > 0.0 ? max(zc * 0.04, 0.08) : 1e9;
@@ -178,7 +187,7 @@ void larp_rr_decode(uint3 id : SV_DispatchThreadID)
                         int2 q = clamp(hc + int2(dx, dy), int2(0, 0), hit_max);
                         float raw = hit_in.Load(int3(q, 0)).x;
                         float d = abs(raw);
-                        if (!isfinite(raw) || d <= 0.001)
+                        if (!larp_isfinite(raw) || d <= 0.001)
                             continue;
                         float w = (dx == 0 && dy == 0) ? 3.0 : 1.0 / (1.0 + 0.5 * float(dx * dx + dy * dy));
                         if (has_depth && zc > 0.0 && (dx != 0 || dy != 0))
@@ -202,7 +211,7 @@ void larp_rr_decode(uint3 id : SV_DispatchThreadID)
             {
                 float raw = hit_in.Load(int3(hc, 0)).x;
                 float d = abs(raw);
-                if (isfinite(raw) && d > 0.001)
+                if (larp_isfinite(raw) && d > 0.001)
                     hit = (d >= 9999.0) ? max_hit : clamp(d, 0.05, max_hit);
             }
             else
@@ -220,7 +229,7 @@ void larp_rr_decode(uint3 id : SV_DispatchThreadID)
                             continue;
                         float raw = hit_in.Load(int3(q, 0)).x;
                         float d = abs(raw);
-                        if (!isfinite(raw) || d <= 0.001)
+                        if (!larp_isfinite(raw) || d <= 0.001)
                             continue;
                         if (dx != 0 || dy != 0)
                         {
@@ -232,7 +241,7 @@ void larp_rr_decode(uint3 id : SV_DispatchThreadID)
                                     continue;
                             }
                             float4 tq = normals_in.Load(int3(dq, 0));
-                            if (!all(isfinite(tq)) || any(tq < 0.0))
+                            if (!all(larp_isfinite4(tq)) || any(tq < 0.0))
                                 continue;
                             if (!any(tq) && !any(albedo_in.Load(int3(dq, 0)).rgb) && !any(specular_in.Load(int3(dq, 0)).rgb))
                                 continue;
@@ -324,7 +333,7 @@ pub fn hit_filter_name(mode: HitFilter) -> &'static str {
 }
 
 fn source() -> String {
-    format!("#define LARP_RR_ROOT \"{ROOT}\"\n{SOURCE}")
+    SOURCE.to_owned()
 }
 
 /// The compiled pass.
@@ -396,23 +405,50 @@ fn make_for_device(device: &ID3D12Device) -> Option<Pass> {
             return None;
         }
     };
-    // SAFETY: the code's own bytes, the root signature inside it; plain creations.
-    let made = unsafe {
-        device
-            .CreateRootSignature::<ID3D12RootSignature>(0, &code)
-            .and_then(|root| {
-                let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
-                    pRootSignature: std::mem::transmute_copy(&root),
-                    CS: D3D12_SHADER_BYTECODE {
-                        pShaderBytecode: code.as_ptr().cast(),
-                        BytecodeLength: code.len(),
-                    },
-                    ..Default::default()
-                };
-                let pso = device.CreateComputePipelineState::<ID3D12PipelineState>(&desc)?;
-                Ok(Pass { root, pso })
-            })
-    };
+    let ranges = [
+        D3D12_DESCRIPTOR_RANGE {
+            RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
+            NumDescriptors: 5,
+            BaseShaderRegister: 0,
+            RegisterSpace: 0,
+            OffsetInDescriptorsFromTableStart: D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND,
+        },
+        D3D12_DESCRIPTOR_RANGE {
+            RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_UAV,
+            NumDescriptors: 4,
+            BaseShaderRegister: 0,
+            RegisterSpace: 0,
+            OffsetInDescriptorsFromTableStart: D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND,
+        },
+    ];
+    let params = [
+        crate::host::root_param_constants(0, 20),
+        D3D12_ROOT_PARAMETER {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+            Anonymous: D3D12_ROOT_PARAMETER_0 {
+                DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE {
+                    NumDescriptorRanges: ranges.len() as u32,
+                    pDescriptorRanges: ranges.as_ptr(),
+                },
+            },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+        },
+    ];
+    let made = crate::host::root_signature_from_params(device, &params).and_then(|root| {
+        // SAFETY: `desc` points at live root signature and shader bytecode for the call.
+        unsafe {
+            let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::transmute_copy(&root),
+                CS: D3D12_SHADER_BYTECODE {
+                    pShaderBytecode: code.as_ptr().cast(),
+                    BytecodeLength: code.len(),
+                },
+                ..Default::default()
+            };
+            let pso = device.CreateComputePipelineState::<ID3D12PipelineState>(&desc)?;
+            Ok(Pass { root, pso })
+        }
+    });
     match made {
         Ok(pass) => {
             tracing::info!("DLSS Ray Reconstruction: the guide decode pass is made");
@@ -1007,7 +1043,7 @@ mod tests {
     #[test]
     fn the_shader_matches_and_views_decode_srgb_albedo_only() {
         let s = source();
-        assert!(s.contains(&format!("#define LARP_RR_ROOT \"{ROOT}\"")));
+        assert!(!s.contains("[RootSignature("));
         assert!(
             s.contains("2.0 / 4095.0")
                 && s.contains("(b.y & 15u) << 8")
@@ -1796,5 +1832,45 @@ mod tests {
         assert_eq!(err.0, "oom at 4k");
         assert_eq!(err.1.len(), 1, "mismatched old ring must be retired on resize OOM");
         assert_eq!(err.1[0].size, [2560, 1440]);
+    }
+
+    fn has_bare_isfinite(src: &str) -> bool {
+        let bytes = src.as_bytes();
+        let needle = "isfinite(";
+        let mut start = 0;
+        while let Some(rel) = src[start..].find(needle) {
+            let idx = start + rel;
+            let prev_is_ident =
+                idx > 0 && (bytes[idx - 1].is_ascii_alphanumeric() || bytes[idx - 1] == b'_');
+            if !prev_is_ident {
+                return true;
+            }
+            start = idx + needle.len();
+        }
+        false
+    }
+
+    #[test]
+    fn rrdecode_shader_avoids_embedded_root_signature_and_isfinite_intrinsic() {
+        let s = source();
+        assert!(!s.contains("[RootSignature("));
+        assert!(!has_bare_isfinite(&s), "rrdecode shader must not call HLSL isfinite()");
+        assert!(s.contains("larp_isfinite("));
+        assert!(s.contains("larp_isfinite4("));
+        assert!(s.contains("0x7F800000u"));
+    }
+
+    #[test]
+    fn rrdecode_pass_builds_on_d3d12() {
+        let Some(host) = crate::host::host() else {
+            eprintln!("SKIPPED rrdecode_pass_builds_on_d3d12: no D3D12 host");
+            return;
+        };
+        assert!(
+            make_for_device(&host.device).is_some(),
+            "rrdecode RootSig + PSO creation failed"
+        );
+        // SAFETY: plain device health query.
+        assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
     }
 }

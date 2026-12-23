@@ -41,9 +41,9 @@ pub(crate) struct PackedTarget<'a> {
     pub format: DXGI_FORMAT,
 }
 
-const ROOT: &str = "RootConstants(num32BitConstants=12, b0), DescriptorTable(SRV(t0, numDescriptors=6), UAV(u0, numDescriptors=2))";
+const ROOT: RootLayout = RootLayout::new(12, 6, 2);
 
-const COUNTS_ROOT: &str = "RootConstants(num32BitConstants=12, b0), DescriptorTable(SRV(t0, numDescriptors=6), UAV(u0, numDescriptors=3))";
+const COUNTS_ROOT: RootLayout = RootLayout::new(12, 6, 3);
 
 pub(super) const PACKING: &str = r#"
 uint pack_title_rgb9e5(float3 color) {
@@ -337,6 +337,111 @@ impl Drop for DescriptorSlot {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct RootLayout {
+    pub constants: u32,
+    pub srvs: u32,
+    pub uavs: u32,
+}
+
+impl RootLayout {
+    pub(super) const fn new(constants: u32, srvs: u32, uavs: u32) -> Self {
+        Self {
+            constants,
+            srvs,
+            uavs,
+        }
+    }
+
+    #[cfg(test)]
+    fn hlsl(self) -> String {
+        match (self.srvs, self.uavs) {
+            (0, 0) => format!("RootConstants(num32BitConstants={}, b0)", self.constants),
+            (s, 0) => format!(
+                "RootConstants(num32BitConstants={}, b0), DescriptorTable(SRV(t0, numDescriptors={s}))",
+                self.constants
+            ),
+            (0, u) => format!(
+                "RootConstants(num32BitConstants={}, b0), DescriptorTable(UAV(u0, numDescriptors={u}))",
+                self.constants
+            ),
+            (s, u) => format!(
+                "RootConstants(num32BitConstants={}, b0), DescriptorTable(SRV(t0, numDescriptors={s}), UAV(u0, numDescriptors={u}))",
+                self.constants
+            ),
+        }
+    }
+
+    fn create(self, device: &ID3D12Device) -> windows::core::Result<ID3D12RootSignature> {
+        let mut ranges = Vec::with_capacity(2);
+        if self.srvs > 0 {
+            ranges.push(D3D12_DESCRIPTOR_RANGE {
+                RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
+                NumDescriptors: self.srvs,
+                BaseShaderRegister: 0,
+                RegisterSpace: 0,
+                OffsetInDescriptorsFromTableStart: D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND,
+            });
+        }
+        if self.uavs > 0 {
+            ranges.push(D3D12_DESCRIPTOR_RANGE {
+                RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_UAV,
+                NumDescriptors: self.uavs,
+                BaseShaderRegister: 0,
+                RegisterSpace: 0,
+                OffsetInDescriptorsFromTableStart: D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND,
+            });
+        }
+        let mut params = Vec::with_capacity(2);
+        params.push(crate::host::root_param_constants(0, self.constants));
+        if !ranges.is_empty() {
+            params.push(D3D12_ROOT_PARAMETER {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+                Anonymous: D3D12_ROOT_PARAMETER_0 {
+                    DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE {
+                        NumDescriptorRanges: ranges.len() as u32,
+                        pDescriptorRanges: ranges.as_ptr(),
+                    },
+                },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+            });
+        }
+        crate::host::root_signature_from_params(device, &params)
+    }
+
+    #[cfg(test)]
+    fn parse_hlsl(spec: &str) -> Self {
+        fn parse_u32_after(s: &str, needle: &str) -> Option<u32> {
+            let rest = s.split_once(needle)?.1;
+            let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+            digits.parse().ok()
+        }
+        fn parse_range(s: &str, kind: &str) -> u32 {
+            let Some((_, rest)) = s.split_once(kind) else {
+                return 0;
+            };
+            let inside = rest.split_once(')').map_or(rest, |(head, _)| head);
+            parse_u32_after(inside, "numDescriptors=").unwrap_or(1)
+        }
+        let constants = parse_u32_after(spec, "num32BitConstants=")
+            .expect("raw reflection root signature missing num32BitConstants");
+        let srvs = parse_range(spec, "SRV(");
+        let uavs = parse_range(spec, "UAV(");
+        Self {
+            constants,
+            srvs,
+            uavs,
+        }
+    }
+}
+
+#[cfg(test)]
+impl From<&str> for RootLayout {
+    fn from(spec: &str) -> Self {
+        Self::parse_hlsl(spec)
+    }
+}
+
 pub(super) struct ComputePass {
     device: ID3D12Device,
     root: ID3D12RootSignature,
@@ -346,7 +451,7 @@ pub(super) struct ComputePass {
 
 pub(super) fn cached_pass(
     pass: &'static OnceLock<Result<ComputePass, &'static str>>,
-    root: &str,
+    root: RootLayout,
     helpers: &str,
     source: &str,
 ) -> Result<&'static ComputePass, &'static str> {
@@ -400,14 +505,15 @@ impl ComputePass {
     fn new(
         device: &ID3D12Device,
         ring: Arc<DescriptorRing>,
-        root: &str,
+        root: RootLayout,
         helpers: &str,
         source: &str,
     ) -> Result<Self, &'static str> {
-        let text = format!("#define RS \"{root}\"\n{helpers}\n{source}");
+        let text = format!("{helpers}\n{source}");
         let bytecode = crate::host::compile(&text, s!("main"), s!("cs_5_1"))
             .map_err(|_| "raw reflection shader compilation failed")?;
-        let root: ID3D12RootSignature = unsafe { device.CreateRootSignature(0, &bytecode) }
+        let root = root
+            .create(device)
             .map_err(|_| "raw reflection root signature creation failed")?;
         let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
             pRootSignature: std::mem::ManuallyDrop::new(Some(root.clone())),
@@ -1090,6 +1196,14 @@ float blend_factor(float factor) {
 }
 #endif
 
+bool larp_isfinite(float v) {
+    return (asuint(v) & 0x7F800000u) != 0x7F800000u;
+}
+
+bool3 larp_isfinite3(float3 v) {
+    return (asuint(v) & 0x7F800000u) != 0x7F800000u;
+}
+
 void store_sample(uint2 p, float3 rgb) {
     rgb.r = (flags & 16u) != 0u ? rgb.r * tint_scale(flags) : rgb.r;
     uint word = pack_title_rgb9e5(rgb);
@@ -1097,7 +1211,6 @@ void store_sample(uint2 p, float3 rgb) {
     if ((flags & 32u) != 0u) second_lit[p] = word;
 }
 
-[RootSignature(RS)]
 [numthreads(16, 16, 1)]
 void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint3 dtid : SV_DispatchThreadID) {
     int2 dims = int2(width, height);
@@ -1110,17 +1223,17 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint3 dtid : SV
     float spatial_taps = (flags & 2u) != 0u ? asfloat(frame_buf.Load(0x74u)) : cpu_spatial_taps;
 
     float exp_v = exposure[uint2(0, 0)].r;
-    bool valid_params = isfinite(exp_v) && exp_v > 0.0
-        && isfinite(in_scale) && in_scale > 0.0
-        && isfinite(out_scale) && out_scale > 0.0
-        && isfinite(s1_const) && s1_const >= 0.0
-        && isfinite(s2_const) && s2_const > 0.0;
-    valid_params = valid_params && isfinite(in_scale * out_scale)
-        && isfinite(s1_const * in_scale * exp_v) && isfinite(s2_const * in_scale * exp_v);
+    bool valid_params = larp_isfinite(exp_v) && exp_v > 0.0
+        && larp_isfinite(in_scale) && in_scale > 0.0
+        && larp_isfinite(out_scale) && out_scale > 0.0
+        && larp_isfinite(s1_const) && s1_const >= 0.0
+        && larp_isfinite(s2_const) && s2_const > 0.0;
+    valid_params = valid_params && larp_isfinite(in_scale * out_scale)
+        && larp_isfinite(s1_const * in_scale * exp_v) && larp_isfinite(s2_const * in_scale * exp_v);
     float s1 = valid_params ? max(s1_const * in_scale * exp_v, 0.0) : 0.0;
     float s2 = valid_params ? max(s2_const * in_scale * exp_v, 0.0) : 0.0;
     float out_mul = valid_params ? (in_scale * out_scale) : 1.0;
-    uint group_size = (isfinite(spatial_taps) && spatial_taps >= 1.0)
+    uint group_size = (larp_isfinite(spatial_taps) && spatial_taps >= 1.0)
         ? (1u + min(uint(round(min(spatial_taps, 24.0))), 24u))
         : 3u;
 
@@ -1153,10 +1266,10 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint3 dtid : SV
                 }
                 if (word != 0xffffffffu && (word & 0x20000000u) == 0u) {
                     float4 mat = material[uint2(coord)];
-                    if (isfinite(mat.a) && mat.a >= 0.0 && mat.a <= 1.0) {
+                    if (larp_isfinite(mat.a) && mat.a >= 0.0 && mat.a <= 1.0) {
                         bool own = ox == 0u && oy == 0u;
                         float3 c = own ? own_rgb : samples[uint2(coord)].rgb;
-                        c = isfinite(c) ? max(c, 0.0) : 0.0;
+                        c = larp_isfinite3(c) ? max(c, 0.0) : 0.0;
                         if (own) {
                             InterlockedOr(tile_has_traced, 1u);
                         }
@@ -1203,7 +1316,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint3 dtid : SV
 #ifdef RR_BLEND_UNIT
                 scale = blend_factor(scale);
 #endif
-                raw = (isfinite(raw) ? max(raw, 0.0) : 0.0) * scale;
+                raw = (larp_isfinite3(raw) ? max(raw, 0.0) : 0.0) * scale;
             }
             store_sample(dtid.xy, filled ? 0.0 : raw);
         }
@@ -1304,7 +1417,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint3 dtid : SV
 #ifdef RR_BLEND_UNIT
     factor = blend_factor(factor);
 #endif
-    float3 weighted = isfinite(own_rgb) ? max(own_rgb, 0.0) : 0.0;
+    float3 weighted = larp_isfinite3(own_rgb) ? max(own_rgb, 0.0) : 0.0;
     store_sample(dtid.xy, weighted * factor);
 }
 "#;
@@ -1389,11 +1502,11 @@ pub(super) mod tests {
 
         pub(in super::super) fn pass(
             &self,
-            root: &str,
+            root: impl Into<RootLayout>,
             helpers: &str,
             source: &str,
         ) -> ComputePass {
-            ComputePass::new(&self.device, self.ring.clone(), root, helpers, source)
+            ComputePass::new(&self.device, self.ring.clone(), root.into(), helpers, source)
                 .expect("raw RR PSO")
         }
 
@@ -2036,7 +2149,6 @@ pub(super) mod tests {
 Texture2D<float4> colors : register(t0);
 RWTexture2D<uint> packed : register(u0);
 RWTexture2D<uint> round_trip : register(u1);
-[RootSignature(RS)]
 [numthreads(8, 1, 1)]
 void main(uint3 id : SV_DispatchThreadID) {
     uint width, height;
@@ -2236,9 +2348,8 @@ void main(uint3 id : SV_DispatchThreadID) {
     #[test]
     fn rrraw_opaque_material_uses_title_low_x() {
         let mut f = Fixture::new();
-        let helpers = SOURCE.split("[RootSignature(RS)]").next().unwrap();
+        let helpers = SOURCE.split("[numthreads(").next().unwrap();
         let source = r#"
-[RootSignature(RS)]
 [numthreads(1, 1, 1)]
 void main(uint3 id : SV_DispatchThreadID) {
     uint3 b = uint3(saturate(material[id.xy].rgb) * 255.0 + 0.5);
@@ -2318,5 +2429,85 @@ void main(uint3 id : SV_DispatchThreadID) {
         assert_eq!(used(), 1);
         drop(reserved);
         assert_eq!(used(), 0);
+    }
+
+    pub(in super::super) fn assert_wine_d3dcompiler_hlsl(name: &str, src: &str) {
+        assert!(
+            !src.contains("[RootSignature("),
+            "{name} shader must not rely on embedded [RootSignature(...)]"
+        );
+        let bytes = src.as_bytes();
+        let needle = "isfinite(";
+        let mut start = 0;
+        while let Some(rel) = src[start..].find(needle) {
+            let idx = start + rel;
+            let prev_is_ident =
+                idx > 0 && (bytes[idx - 1].is_ascii_alphanumeric() || bytes[idx - 1] == b'_');
+            assert!(
+                prev_is_ident,
+                "{name} shader must not call HLSL isfinite() directly"
+            );
+            start = idx + needle.len();
+        }
+    }
+
+    #[test]
+    fn root_layout_parses_and_formats_hlsl_descriptors() {
+        assert_eq!(
+            RootLayout::from("RootConstants(num32BitConstants=1, b0), DescriptorTable(UAV(u0))"),
+            RootLayout::new(1, 0, 1)
+        );
+        assert_eq!(
+            RootLayout::from(
+                "RootConstants(num32BitConstants=1, b0), DescriptorTable(SRV(t0), UAV(u0, numDescriptors=2))"
+            ),
+            RootLayout::new(1, 1, 2)
+        );
+        assert_eq!(
+            RootLayout::from(
+                "RootConstants(num32BitConstants=40, b0), DescriptorTable(SRV(t0, numDescriptors=5), UAV(u0))"
+            ),
+            RootLayout::new(40, 5, 1)
+        );
+        assert_eq!(
+            RootLayout::new(12, 6, 2).hlsl(),
+            "RootConstants(num32BitConstants=12, b0), DescriptorTable(SRV(t0, numDescriptors=6), UAV(u0, numDescriptors=2))"
+        );
+        assert_eq!(
+            RootLayout::new(1, 0, 1).hlsl(),
+            "RootConstants(num32BitConstants=1, b0), DescriptorTable(UAV(u0, numDescriptors=1))"
+        );
+    }
+
+    #[test]
+    fn rrraw_energy_shader_avoids_embedded_root_signature_and_isfinite_intrinsic() {
+        assert_wine_d3dcompiler_hlsl("rrraw::energy::PACKING", PACKING);
+        assert_wine_d3dcompiler_hlsl("rrraw::energy::SOURCE", SOURCE);
+        assert!(SOURCE.contains("larp_isfinite("));
+        assert!(SOURCE.contains("larp_isfinite3("));
+        assert!(SOURCE.contains("0x7F800000u"));
+    }
+
+    #[test]
+    fn rrraw_all_passes_build_on_d3d12() {
+        let Some(host) = crate::host::host() else {
+            eprintln!("SKIPPED rrraw_all_passes_build_on_d3d12: no D3D12 host");
+            return;
+        };
+        prepare().expect("rrraw::energy pass failed");
+        prepare_counts().expect("rrraw::energy counts pass failed");
+        blended_pass(false).expect("rrraw::energy blended pass failed");
+        blended_pass(true).expect("rrraw::energy blended counts pass failed");
+        crate::rrraw::distance::prepare().expect("rrraw::distance pass failed");
+        crate::rrraw::layers::prepare().expect("rrraw::layers pass failed");
+        crate::rrraw::guides::glass::test_prepare(false)
+            .expect("rrraw::guides::glass(false) pass failed");
+        crate::rrraw::guides::glass::test_prepare(true)
+            .expect("rrraw::guides::glass(true) pass failed");
+        crate::rrraw::guides::specular_motion::prepare()
+            .expect("rrraw::guides::specular_motion pass failed");
+        crate::rrraw::guides::water::prepare().expect("rrraw::guides::water pass failed");
+        // SAFETY: plain device health query.
+        assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
     }
 }

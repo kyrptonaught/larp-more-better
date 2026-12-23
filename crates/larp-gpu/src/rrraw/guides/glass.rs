@@ -7,15 +7,15 @@ use crate::host::HostList;
 
 use super::super::distance::depth_view;
 use super::super::energy::{
-    ComputePass, OutputState, Prepared, ReadView, WriteView, cached_pass, check_extent, groups,
-    texture_desc,
+    ComputePass, OutputState, Prepared, ReadView, RootLayout, WriteView, cached_pass, check_extent,
+    groups, texture_desc,
 };
 use super::super::hit::Camera;
 use super::{SURFACE, Target, Targets, ray_views, view_words};
 
 pub(super) const REFLECTOR_FORMAT: DXGI_FORMAT = DXGI_FORMAT_R32_FLOAT;
-const ROOT: &str = "RootConstants(num32BitConstants=20, b0), DescriptorTable(SRV(t0, numDescriptors=4), UAV(u0, numDescriptors=4))";
-const ROOT_ALBEDO: &str = "RootConstants(num32BitConstants=20, b0), DescriptorTable(SRV(t0, numDescriptors=4), UAV(u0, numDescriptors=5))";
+const ROOT: RootLayout = RootLayout::new(20, 4, 4);
+const ROOT_ALBEDO: RootLayout = RootLayout::new(20, 4, 5);
 static PASS: OnceLock<Result<ComputePass, &'static str>> = OnceLock::new();
 static PASS_ALBEDO: OnceLock<Result<ComputePass, &'static str>> = OnceLock::new();
 static REFLECTOR: Target = Target::new();
@@ -52,6 +52,11 @@ fn pass(darken: bool) -> Result<&'static ComputePass, &'static str> {
 
 pub(crate) fn prepare() -> Result<(), &'static str> {
     pass(darken_albedo()).map(|_| ())
+}
+
+#[cfg(test)]
+pub(in crate::rrraw) fn test_prepare(darken: bool) -> Result<(), &'static str> {
+    pass(darken).map(|_| ())
 }
 
 pub(super) fn clear() {
@@ -213,7 +218,6 @@ bool glass_traced(uint2 p) {
     return word != 0xffffffffu && (word & 0xa0000000u) == 0x80000000u;
 }
 
-[RootSignature(RS)]
 [numthreads(8, 8, 1)]
 void main(uint3 id : SV_DispatchThreadID) {
     if (any(id.xy >= size)) return;
@@ -230,7 +234,7 @@ void main(uint3 id : SV_DispatchThreadID) {
     float ndotv = saturate(dot(n, -ray));
     int2 center = int2(min(id.xy * grid / size, grid - 1u));
     float distance = distance_in[center].x;
-    if (!glass_traced(center) || !isfinite(distance) || distance == 0.0) {
+    if (!glass_traced(center) || !larp_isfinite(distance) || distance == 0.0) {
         distance = 0.0;
         float best = 16.0;
         [loop]
@@ -240,7 +244,7 @@ void main(uint3 id : SV_DispatchThreadID) {
             if (any(tap < 0) || any(tap >= int2(grid))) continue;
             if (!glass_traced(tap)) continue;
             float d = distance_in[tap].x;
-            if (!isfinite(d) || d == 0.0) continue;
+            if (!larp_isfinite(d) || d == 0.0) continue;
             int2 at = int2(id.xy) + neighbors[i];
             if (any(at < 0) || any(at >= int2(size))) continue;
             uint2 candidate = layer_in[at];
@@ -529,5 +533,10 @@ mod tests {
         }
         assert_eq!(normals[12..], [0; 4]);
         assert_eq!(reflector, [0.8f32, 0.8, 0.8, 0.5].map(f32::to_bits));
+    }
+
+    #[test]
+    fn rrraw_glass_shader_avoids_embedded_root_signature_and_isfinite_intrinsic() {
+        crate::rrraw::energy::tests::assert_wine_d3dcompiler_hlsl("rrraw::guides::glass", SOURCE);
     }
 }

@@ -279,8 +279,12 @@ float3 unpack_normal(uint word, bool x_high) {
     return normalize(n);
 }
 
+bool larp_isfinite(float v) {
+    return (asuint(v) & 0x7F800000u) != 0x7F800000u;
+}
+
 float guide_distance(float distance) {
-    return !isfinite(distance) ? 0.0 : (distance < 0.0 ? 65504.0 : distance);
+    return !larp_isfinite(distance) ? 0.0 : (distance < 0.0 ? 65504.0 : distance);
 }
 
 static const int2 neighbors[24] = {
@@ -513,5 +517,12 @@ mod tests {
         assert_ne!(texel(&water, 2), texel(&glass, 2));
         assert_eq!(texel(&water, 2)[2], [0x4000]);
         assert_eq!(texel(&both, 2)[2], [0x4400]);
+    }
+
+    #[test]
+    fn rrraw_guides_surface_avoids_embedded_root_signature_and_isfinite_intrinsic() {
+        crate::rrraw::energy::tests::assert_wine_d3dcompiler_hlsl("rrraw::guides::SURFACE", SURFACE);
+        assert!(SURFACE.contains("larp_isfinite("));
+        assert!(SURFACE.contains("0x7F800000u"));
     }
 }
