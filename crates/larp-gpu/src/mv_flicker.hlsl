@@ -78,7 +78,7 @@ Texture2D<float2> mvA      : register(t7); // slot(t-2)
 Texture2D<float2> mvB      : register(t8); // slot(t-1)
 Texture2D<float2> mvC      : register(t9); // slot(t)
 
-RWByteAddressBuffer stats        : register(u0);
+RWStructuredBuffer<uint> stats   : register(u0);
 RWTexture2D<float4> outLumaDepth : register(u1);
 RWTexture2D<float2> outMv        : register(u2);
 
@@ -133,13 +133,13 @@ float env_diff(float v, float lo, float hi)
 
 void mark_bbox_and_tile(uint2 p, uint2 grid_sz)
 {
-    stats.InterlockedMin(W_BBOX_MIN_X * 4u, p.x);
-    stats.InterlockedMin(W_BBOX_MIN_Y * 4u, p.y);
-    stats.InterlockedMax(W_BBOX_MAX_X * 4u, p.x);
-    stats.InterlockedMax(W_BBOX_MAX_Y * 4u, p.y);
+    InterlockedMin(stats[W_BBOX_MIN_X], p.x);
+    InterlockedMin(stats[W_BBOX_MIN_Y], p.y);
+    InterlockedMax(stats[W_BBOX_MAX_X], p.x);
+    InterlockedMax(stats[W_BBOX_MAX_Y], p.y);
     uint tx = min(7u, (p.x * 8u) / max(grid_sz.x, 1u));
     uint ty = min(7u, (p.y * 8u) / max(grid_sz.y, 1u));
-    stats.InterlockedAdd((W_TILE_BASE + ty * 8u + tx) * 4u, 1u);
+    InterlockedAdd(stats[W_TILE_BASE + ty * 8u + tx], 1u);
 }
 
 #if PASS == 0 // ---------------- PASS_CLEAR ----------------
@@ -153,15 +153,15 @@ void main(uint3 gtid : SV_GroupThreadID)
         if (i < 32u)
         {
             uint val = (i == 4u || i == 5u || i == 20u || i == 21u) ? 0xFFFFFFFFu : 0u;
-            stats.Store(i * 4u, val);
+            stats[i] = val;
         }
         return;
     }
 
     // Clear 512-byte main stats buffer (128 words = 2 words per thread).
     uint v0 = (i == W_BBOX_MIN_X || i == W_BBOX_MIN_Y) ? 0xFFFFFFFFu : 0u;
-    stats.Store(i * 4u, v0);
-    stats.Store((i + 64u) * 4u, 0u);
+    stats[i] = v0;
+    stats[i + 64u] = 0u;
 }
 
 #elif PASS == 1 // ---------------- PASS_CAPTURE ----------------
@@ -408,22 +408,22 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex)
 
     if (gi == 0u)
     {
-        if (gs_nan[0] != 0u) stats.InterlockedAdd(W_NAN_PX * 4u, gs_nan[0]);
-        if (gs_inf[0] != 0u) stats.InterlockedAdd(W_INF_PX * 4u, gs_inf[0]);
-        if (gs_neg[0] != 0u) stats.InterlockedAdd(W_NEG_PX * 4u, gs_neg[0]);
-        if (gs_firefly[0] != 0u) stats.InterlockedAdd(W_FIREFLY_PX * 4u, gs_firefly[0]);
-        if (gs_magenta[0] != 0u) stats.InterlockedAdd(W_MAGENTA_PX * 4u, gs_magenta[0]);
-        if (gs_neon[0] != 0u) stats.InterlockedAdd(W_NEON_PX * 4u, gs_neon[0]);
-        if (gs_mv_nan[0] != 0u) stats.InterlockedAdd(W_MV_NAN_PX * 4u, gs_mv_nan[0]);
-        if (gs_mv_zero[0] != 0u) stats.InterlockedAdd(W_MV_ZERO_PX * 4u, gs_mv_zero[0]);
-        if (gs_depth_zero[0] != 0u) stats.InterlockedAdd(W_DEPTH_ZERO_PX * 4u, gs_depth_zero[0]);
-        if (gs_luma_sum[0] != 0u) stats.InterlockedAdd(W_LUMA_SUM * 4u, gs_luma_sum[0]);
+        if (gs_nan[0] != 0u) InterlockedAdd(stats[W_NAN_PX], gs_nan[0]);
+        if (gs_inf[0] != 0u) InterlockedAdd(stats[W_INF_PX], gs_inf[0]);
+        if (gs_neg[0] != 0u) InterlockedAdd(stats[W_NEG_PX], gs_neg[0]);
+        if (gs_firefly[0] != 0u) InterlockedAdd(stats[W_FIREFLY_PX], gs_firefly[0]);
+        if (gs_magenta[0] != 0u) InterlockedAdd(stats[W_MAGENTA_PX], gs_magenta[0]);
+        if (gs_neon[0] != 0u) InterlockedAdd(stats[W_NEON_PX], gs_neon[0]);
+        if (gs_mv_nan[0] != 0u) InterlockedAdd(stats[W_MV_NAN_PX], gs_mv_nan[0]);
+        if (gs_mv_zero[0] != 0u) InterlockedAdd(stats[W_MV_ZERO_PX], gs_mv_zero[0]);
+        if (gs_depth_zero[0] != 0u) InterlockedAdd(stats[W_DEPTH_ZERO_PX], gs_depth_zero[0]);
+        if (gs_luma_sum[0] != 0u) InterlockedAdd(stats[W_LUMA_SUM], gs_luma_sum[0]);
         // Shift group luma^2 sum right by 4 (div by 16) so 960x540*255^2 never overflows u32.
         uint sq_scaled = (gs_luma_sq[0] + 8u) >> 4u;
-        if (sq_scaled != 0u) stats.InterlockedAdd(W_LUMA_SQ_SUM * 4u, sq_scaled);
-        if (gs_mv_mag[0] != 0u) stats.InterlockedAdd(W_MV_MAG_SUM * 4u, gs_mv_mag[0]);
-        if (gs_valid_color[0] != 0u) stats.InterlockedAdd(W_VALID_COLOR_PX * 4u, gs_valid_color[0]);
-        if (gs_valid_mv[0] != 0u) stats.InterlockedAdd(W_VALID_MV_PX * 4u, gs_valid_mv[0]);
+        if (sq_scaled != 0u) InterlockedAdd(stats[W_LUMA_SQ_SUM], sq_scaled);
+        if (gs_mv_mag[0] != 0u) InterlockedAdd(stats[W_MV_MAG_SUM], gs_mv_mag[0]);
+        if (gs_valid_color[0] != 0u) InterlockedAdd(stats[W_VALID_COLOR_PX], gs_valid_color[0]);
+        if (gs_valid_mv[0] != 0u) InterlockedAdd(stats[W_VALID_MV_PX], gs_valid_mv[0]);
     }
 }
 
@@ -634,7 +634,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex)
                         {
                             uint spike_q = min(1023u, uint(saturate(best_spike) * 1023.0 + 0.5));
                             uint key = (spike_q << 22u) | ((uint(p.y) & 0x7FFu) << 11u) | (uint(p.x) & 0x7FFu);
-                            stats.InterlockedMax(W_WORST_KEY * 4u, key);
+                            InterlockedMax(stats[W_WORST_KEY], key);
                         }
                     }
                 }
@@ -672,12 +672,12 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex)
 
     if (gi == 0u)
     {
-        if (gs_tracked[0] != 0u) stats.InterlockedAdd(W_TRACKED_VALID * 4u, gs_tracked[0]);
-        if (gs_disocc[0] != 0u) stats.InterlockedAdd(W_DISOCCLUDED * 4u, gs_disocc[0]);
-        if (gs_aba_bright[0] != 0u) stats.InterlockedAdd(W_ABA_BRIGHT * 4u, gs_aba_bright[0]);
-        if (gs_aba_dark[0] != 0u) stats.InterlockedAdd(W_ABA_DARK * 4u, gs_aba_dark[0]);
-        if (gs_aba_chroma[0] != 0u) stats.InterlockedAdd(W_ABA_CHROMA * 4u, gs_aba_chroma[0]);
-        if (gs_abba[0] != 0u) stats.InterlockedAdd(W_ABBA_2F * 4u, gs_abba[0]);
+        if (gs_tracked[0] != 0u) InterlockedAdd(stats[W_TRACKED_VALID], gs_tracked[0]);
+        if (gs_disocc[0] != 0u) InterlockedAdd(stats[W_DISOCCLUDED], gs_disocc[0]);
+        if (gs_aba_bright[0] != 0u) InterlockedAdd(stats[W_ABA_BRIGHT], gs_aba_bright[0]);
+        if (gs_aba_dark[0] != 0u) InterlockedAdd(stats[W_ABA_DARK], gs_aba_dark[0]);
+        if (gs_aba_chroma[0] != 0u) InterlockedAdd(stats[W_ABA_CHROMA], gs_aba_chroma[0]);
+        if (gs_abba[0] != 0u) InterlockedAdd(stats[W_ABBA_2F], gs_abba[0]);
     }
 }
 
@@ -685,7 +685,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex)
 [numthreads(1, 1, 1)]
 void main(uint3 id : SV_DispatchThreadID)
 {
-    uint key = stats.Load(W_WORST_KEY * 4u);
+    uint key = stats[W_WORST_KEY];
     if (key == 0u)
         return;
 
@@ -707,12 +707,12 @@ void main(uint3 id : SV_DispatchThreadID)
     float Y_C = histC.SampleLevel(linearClamp, (q1 + 0.5) * inv_rsz, 0.0).x;
     float z_B = meters(sB.w);
 
-    stats.Store(W_WORST_YA * 4u, asuint(Y_A));
-    stats.Store(W_WORST_YB * 4u, asuint(Y_B));
-    stats.Store(W_WORST_YC * 4u, asuint(Y_C));
-    stats.Store(W_WORST_ZB * 4u, asuint(z_B));
-    stats.Store(W_WORST_MVX * 4u, asuint(mv_B.x));
-    stats.Store(W_WORST_MVY * 4u, asuint(mv_B.y));
+    stats[W_WORST_YA] = asuint(Y_A);
+    stats[W_WORST_YB] = asuint(Y_B);
+    stats[W_WORST_YC] = asuint(Y_C);
+    stats[W_WORST_ZB] = asuint(z_B);
+    stats[W_WORST_MVX] = asuint(mv_B.x);
+    stats[W_WORST_MVY] = asuint(mv_B.y);
 }
 
 #elif PASS == 4 // ---------------- PASS_HDR_SCAN ----------------
@@ -774,12 +774,14 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex)
         }
     }
 
+    const uint base_word = stats_offset >> 2u;
+
     if (hit)
     {
-        stats.InterlockedMin(stats_offset + 16u, hit_xy.x);
-        stats.InterlockedMin(stats_offset + 20u, hit_xy.y);
-        stats.InterlockedMax(stats_offset + 24u, hit_xy.x);
-        stats.InterlockedMax(stats_offset + 28u, hit_xy.y);
+        InterlockedMin(stats[base_word + 4u], hit_xy.x);
+        InterlockedMin(stats[base_word + 5u], hit_xy.y);
+        InterlockedMax(stats[base_word + 6u], hit_xy.x);
+        InterlockedMax(stats[base_word + 7u], hit_xy.y);
     }
 
     gs_h_nan[gi] = l_nan;
@@ -803,10 +805,10 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex)
 
     if (gi == 0u)
     {
-        if (gs_h_nan[0] != 0u) stats.InterlockedAdd(stats_offset + 0u, gs_h_nan[0]);
-        if (gs_h_inf[0] != 0u) stats.InterlockedAdd(stats_offset + 4u, gs_h_inf[0]);
-        if (gs_h_neg[0] != 0u) stats.InterlockedAdd(stats_offset + 8u, gs_h_neg[0]);
-        if (gs_h_ff[0] != 0u) stats.InterlockedAdd(stats_offset + 12u, gs_h_ff[0]);
+        if (gs_h_nan[0] != 0u) InterlockedAdd(stats[base_word + 0u], gs_h_nan[0]);
+        if (gs_h_inf[0] != 0u) InterlockedAdd(stats[base_word + 1u], gs_h_inf[0]);
+        if (gs_h_neg[0] != 0u) InterlockedAdd(stats[base_word + 2u], gs_h_neg[0]);
+        if (gs_h_ff[0] != 0u) InterlockedAdd(stats[base_word + 3u], gs_h_ff[0]);
     }
 }
 #endif

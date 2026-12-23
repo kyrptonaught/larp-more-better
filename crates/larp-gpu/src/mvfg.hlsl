@@ -46,9 +46,57 @@ Texture2D<float4> depthA : register(t4);
 Texture2D<float4> mvA : register(t5);
 RWTexture2D<float4> dil : register(u0);
 RWBuffer<uint> keys : register(u1);
-RWTexture2D<float4> lvl[7] : register(u2);
+RWTexture2D<float4> lvl0 : register(u2);
+RWTexture2D<float4> lvl1 : register(u3);
+RWTexture2D<float4> lvl2 : register(u4);
+RWTexture2D<float4> lvl3 : register(u5);
+RWTexture2D<float4> lvl4 : register(u6);
+RWTexture2D<float4> lvl5 : register(u7);
+RWTexture2D<float4> lvl6 : register(u8);
 RWTexture2D<float4> outImg : register(u9);
 SamplerState linearClamp : register(s0);
+
+void lvl_dims(uint i, out uint w, out uint h)
+{
+    w = 0u;
+    h = 0u;
+    switch (i)
+    {
+    case 0u: lvl0.GetDimensions(w, h); break;
+    case 1u: lvl1.GetDimensions(w, h); break;
+    case 2u: lvl2.GetDimensions(w, h); break;
+    case 3u: lvl3.GetDimensions(w, h); break;
+    case 4u: lvl4.GetDimensions(w, h); break;
+    case 5u: lvl5.GetDimensions(w, h); break;
+    default: lvl6.GetDimensions(w, h); break;
+    }
+}
+float4 lvl_load(uint i, int2 p)
+{
+    switch (i)
+    {
+    case 0u: return lvl0[p];
+    case 1u: return lvl1[p];
+    case 2u: return lvl2[p];
+    case 3u: return lvl3[p];
+    case 4u: return lvl4[p];
+    case 5u: return lvl5[p];
+    default: return lvl6[p];
+    }
+}
+void lvl_store(uint i, int2 p, float4 v)
+{
+    switch (i)
+    {
+    case 0u: lvl0[p] = v; break;
+    case 1u: lvl1[p] = v; break;
+    case 2u: lvl2[p] = v; break;
+    case 3u: lvl3[p] = v; break;
+    case 4u: lvl4[p] = v; break;
+    case 5u: lvl5[p] = v; break;
+    default: lvl6[p] = v; break;
+    }
+}
 
 float rz_of(float d) { return (flags & F_DEPTH_INVERTED) != 0u ? d : 1.0 - d; }
 float meters(float rz)
@@ -157,7 +205,7 @@ float2 mA(int2 q) { return mv_of(mvA, clamp(q, int2(0, 0), int2(rszA) - 1), vsca
     if (o.x >= int(rsz.x) || o.y >= int(rsz.y))
         return;
     keys[uint(o.y) * rsz.x + uint(o.x)] = 0u;
-    lvl[0][o] = float4(0.0, 0.0, 0.0, 0.0);
+    lvl0[o] = float4(0.0, 0.0, 0.0, 0.0);
 }
 #elif PASS == 2 || PASS == 3 // ---------------- scatter: B's texels to their place at time t ----------------
 void splat(float2 pos, uint key, float4 v)
@@ -174,7 +222,7 @@ void splat(float2 pos, uint key, float4 v)
         InterlockedMax(keys[i], key, was);
 #else
         if (keys[i] == key)
-            lvl[0][q] = v;
+            lvl0[q] = v;
 #endif
     }
 }
@@ -201,8 +249,8 @@ void splat(float2 pos, uint key, float4 v)
 [numthreads(8, 8, 1)] void main(uint3 id : SV_DispatchThreadID)
 {
     uint sw, sh, dw, dh;
-    lvl[level].GetDimensions(sw, sh);
-    lvl[level + 1].GetDimensions(dw, dh);
+    lvl_dims(level, sw, sh);
+    lvl_dims(level + 1u, dw, dh);
     const int2 o = int2(id.xy);
     if (o.x >= int(dw) || o.y >= int(dh))
         return;
@@ -213,29 +261,29 @@ void splat(float2 pos, uint key, float4 v)
         const int2 q = o * 2 + int2(j & 1, j >> 1);
         if (q.x >= int(sw) || q.y >= int(sh))
             continue;
-        const float4 v = lvl[level][q];
+        const float4 v = lvl_load(level, q);
         if (v.w > 0.5 && v.z < bd)
         {
             bd = v.z;
             best = v;
         }
     }
-    lvl[level + 1][o] = best;
+    lvl_store(level + 1u, o, best);
 }
 #elif PASS == 5 // ---------------- pyramid up: a hole takes its parent ----------------
 [numthreads(8, 8, 1)] void main(uint3 id : SV_DispatchThreadID)
 {
     uint fw, fh, pw, ph;
-    lvl[level].GetDimensions(fw, fh);
-    lvl[level + 1].GetDimensions(pw, ph);
+    lvl_dims(level, fw, fh);
+    lvl_dims(level + 1u, pw, ph);
     const int2 o = int2(id.xy);
     if (o.x >= int(fw) || o.y >= int(fh))
         return;
-    if (lvl[level][o].w > 0.5)
+    if (lvl_load(level, o).w > 0.5)
         return;
-    const float4 p = lvl[level + 1][min(o / 2, int2(pw, ph) - 1)];
+    const float4 p = lvl_load(level + 1u, min(o / 2, int2(pw, ph) - 1));
     if (p.w > 0.5)
-        lvl[level][o] = float4(p.xyz, 1.0);
+        lvl_store(level, o, float4(p.xyz, 1.0));
 }
 #elif PASS == 6 // ---------------- resolve: the generated frame at time t ----------------
 // Colors are worked on in "8-bit units", 0..255 of a display encoding (as stored for the title's 8-bit pictures, PQ
@@ -297,7 +345,7 @@ bool near_edge(bool inA_, int2 q, float zP)
     const float2 sc = float2(osz) / float2(rsz);
     const float2 scA = float2(osz) / float2(rszA);
     const int2 r = clamp(int2(float2(p) / sc), int2(0, 0), int2(rsz) - 1);
-    float4 v = lvl[0][r];
+    float4 v = lvl0[r];
     // no motion found at any pyramid level (a band wider than the coarsest cell where the scene enters the frame while
     // turning): B's own motion here
     if (v.w < 0.5)
