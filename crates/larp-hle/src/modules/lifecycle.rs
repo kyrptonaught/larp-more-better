@@ -151,6 +151,19 @@ pub extern "system" fn UnregisterAppConstrainedChangeNotification(registration: 
 static TITLE_PROCS: LazyLock<Mutex<HashMap<usize, isize>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
+/// The extended style a title window is made with. Wine paints the icon of a caption under its
+/// lock of all windows and then waits for the window's surface. A thread that peeks at its
+/// messages at that moment flushes that surface and then waits for the lock, so the title hung
+/// in its first `ShowWindow` now and then. A window with this style and no icon of its own has
+/// none painted.
+fn window_ex_style(on_wine: bool, parent: HWND, style: u32, ex_style: u32) -> u32 {
+    if on_wine && parent.is_null() && style & wm::WS_CAPTION == wm::WS_CAPTION {
+        ex_style | wm::WS_EX_DLGMODALFRAME
+    } else {
+        ex_style
+    }
+}
+
 pub extern "system" fn CreateWindowExW(
     ex_style: u32,
     class: PCWSTR,
@@ -166,7 +179,8 @@ pub extern "system" fn CreateWindowExW(
     param: *const c_void,
 ) -> HWND {
     let (x, y, width, height) = fit(parent, x, y, width, height);
-    // SAFETY: the title's own arguments, forwarded (the size fitted).
+    let ex_style = window_ex_style(super::dstorage::on_wine(), parent, style, ex_style);
+    // SAFETY: the title's own arguments, forwarded (the size and the extended style adjusted).
     let hwnd = unsafe {
         wm::CreateWindowExW(
             ex_style, class, name, style, x, y, width, height, parent, menu, instance, param,
@@ -192,7 +206,8 @@ pub extern "system" fn CreateWindowExA(
     param: *const c_void,
 ) -> HWND {
     let (x, y, width, height) = fit(parent, x, y, width, height);
-    // SAFETY: the title's own arguments, forwarded (the size fitted).
+    let ex_style = window_ex_style(super::dstorage::on_wine(), parent, style, ex_style);
+    // SAFETY: the title's own arguments, forwarded (the size and the extended style adjusted).
     let hwnd = unsafe {
         wm::CreateWindowExA(
             ex_style, class, name, style, x, y, width, height, parent, menu, instance, param,
@@ -658,6 +673,19 @@ mod wndproc_tests {
         }
         // SAFETY: forwarding unhandled messages to the ANSI default procedure.
         unsafe { wm::DefWindowProcA(hwnd, message, wparam, lparam) }
+    }
+
+    #[test]
+    fn a_captioned_top_level_window_gets_no_icon_under_wine_only() {
+        let (top, child) = (std::ptr::null_mut(), 1 as HWND);
+        let (titled, bare) = (wm::WS_OVERLAPPEDWINDOW, wm::WS_POPUP | wm::WS_BORDER);
+        let wanted = wm::WS_EX_APPWINDOW | wm::WS_EX_DLGMODALFRAME;
+        assert_eq!(window_ex_style(true, top, titled, wm::WS_EX_APPWINDOW), wanted);
+        for (on_wine, parent, style) in
+            [(false, top, titled), (true, child, titled), (true, top, bare)]
+        {
+            assert_eq!(window_ex_style(on_wine, parent, style, wm::WS_EX_APPWINDOW), wm::WS_EX_APPWINDOW);
+        }
     }
 
     #[test]
