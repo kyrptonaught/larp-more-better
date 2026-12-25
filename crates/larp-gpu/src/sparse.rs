@@ -232,6 +232,41 @@ static REFUSED: [AtomicU64; CLASSES] = [const { AtomicU64::new(0) }; CLASSES];
 static MAPS: [AtomicU64; CLASSES] = [const { AtomicU64::new(0) }; CLASSES];
 static UNMAPS: [AtomicU64; CLASSES] = [const { AtomicU64::new(0) }; CLASSES];
 
+const NVIDIA_VENDOR_ID: u32 = 0x10de;
+
+/// Decides whether `LARP_WINE_NO_SPARSE` disables reserved (tiled) buffers.
+///
+/// An explicit non-empty value always wins (`"0"` keeps reserved buffers; any other
+/// non-empty value disables them). When unset or blank, this defaults to `true` under
+/// Wine on NVIDIA (`0x10de`) or when the adapter vendor cannot be identified (failing
+/// closed to preserve NVIDIA kernel crash protection), and `false` for identified
+/// non-NVIDIA GPUs (AMD RADV / Steam Deck, Intel ANV) and everywhere on native Windows.
+fn wine_no_sparse_for(raw: Option<&str>, wine: bool, vendor: Option<u32>) -> bool {
+    match raw.map(str::trim) {
+        Some(v) if !v.is_empty() => v != "0",
+        _ => wine && matches!(vendor, None | Some(0 | NVIDIA_VENDOR_ID)),
+    }
+}
+
+/// DXVK can report an NVIDIA GPU as AMD (`dxgi.hideNvidiaGpu`) but keeps the real adapter name.
+fn effective_vendor(vendor: u32, description: &[u16]) -> Option<u32> {
+    if String::from_utf16_lossy(description).to_ascii_uppercase().contains("NVIDIA") {
+        return Some(NVIDIA_VENDOR_ID);
+    }
+    (vendor != 0).then_some(vendor)
+}
+
+fn device_adapter_vendor(device: &ID3D12Device) -> Option<u32> {
+    // SAFETY: plain LUID query on live device and DXGI lookup by LUID.
+    let luid = unsafe { device.GetAdapterLuid() };
+    let factory: windows::Win32::Graphics::Dxgi::IDXGIFactory4 =
+        unsafe { windows::Win32::Graphics::Dxgi::CreateDXGIFactory1() }.ok()?;
+    let adapter: windows::Win32::Graphics::Dxgi::IDXGIAdapter1 =
+        unsafe { factory.EnumAdapterByLuid(luid) }.ok()?;
+    let desc = unsafe { adapter.GetDesc1() }.ok()?;
+    effective_vendor(desc.VendorId, &desc.Description)
+}
+
 /// The device's tiled resources tier (0 where it is not known).
 fn tier(device: &ID3D12Device) -> i32 {
     let known = TIER.load(Ordering::Relaxed);
@@ -248,19 +283,29 @@ fn tier(device: &ID3D12Device) -> i32 {
     // capture: a replay builds the structures again in buffers it maps itself, and one of a
     // capture with reserved buffers stopped the card in a structure build (NVIDIA Nsight
     // Graphics 2026.4 under Proton; whether the mappings are why is not shown).
-    // `LARP_WINE_NO_SPARSE` (on by default under Wine; `=0` turns it off): no reserved
-    // buffers. A session on an RTX 5070 Ti (driver 620.73, Proton + vkd3d) ended with the
-    // whole PC down, the kernel saying `intermapRegisterDmaMapping: Failed to insert new
-    // mapping node` and `gpu_vaspace.c:1846/4155` asserts: the GPU virtual address space
-    // map/unmap paths that vkd3d's sparse binding (UpdateTileMappings -> vkQueueBindSparse)
-    // drives at every chunk map/unmap. Whole buffers take no such path.
-    let no_sparse = match std::env::var("LARP_WINE_NO_SPARSE") {
-        Ok(v) => v != "0",
-        Err(_) => crate::host::on_wine(),
+    // `LARP_WINE_NO_SPARSE` (on by default under Wine on NVIDIA `0x10de` or unknown adapter;
+    // `=0` turns it off, `=1` forces it on): no reserved buffers. A session on an RTX 5070 Ti
+    // (driver 620.73, Proton + vkd3d) ended with the whole PC down, the kernel saying
+    // `intermapRegisterDmaMapping: Failed to insert new mapping node` and
+    // `gpu_vaspace.c:1846/4155` asserts: the GPU virtual address space map/unmap paths that
+    // vkd3d's sparse binding (UpdateTileMappings -> vkQueueBindSparse) drives at every chunk
+    // map/unmap. Whole buffers take no such path; identified non-NVIDIA GPUs (AMD RADV /
+    // Steam Deck, Intel ANV) keep sparse tiling under Wine; an adapter named NVIDIA counts as
+    // NVIDIA even if DXVK reports it as AMD (`dxgi.hideNvidiaGpu`).
+    let wine = crate::host::on_wine();
+    let raw = std::env::var("LARP_WINE_NO_SPARSE").ok();
+    let explicit = raw.as_deref().map(str::trim).is_some_and(|v| !v.is_empty());
+    let vendor = if wine && !explicit {
+        device_adapter_vendor(device)
+    } else {
+        None
     };
+    let no_sparse = wine_no_sparse_for(raw.as_deref(), wine, vendor);
     if tier >= D3D12_TILED_RESOURCES_TIER_1.0 && no_sparse {
+        let vendor_tag = vendor.map(|v| format!("0x{v:04x}"));
         tracing::warn!(
             tier,
+            vendor = vendor_tag.as_deref().unwrap_or(if explicit { "override" } else { "unknown" }),
             "LARP_WINE_NO_SPARSE: no reserved buffers (NVIDIA GPU VA mapping crash under Wine); ray tracing's \
              structure memory, positions' pool and streamed geometry's buffers are made whole (LARP_WINE_NO_SPARSE=0 to undo)"
         );
@@ -897,4 +942,71 @@ fn pending_idle_wake_tracks_pressure_boundaries_without_requeueing() {
     assert_eq!(cutoff(1_999_999, false), None);
     assert_eq!(cutoff(2_000_000, false), Some(at));
     assert_eq!(cutoff(2_000_000, true), Some(at + 1_500_000));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{NVIDIA_VENDOR_ID, effective_vendor, wine_no_sparse_for};
+
+    const AMD_VENDOR_ID: u32 = 0x1002;
+    const INTEL_VENDOR_ID: u32 = 0x8086;
+
+    fn desc_utf16(name: &str) -> [u16; 128] {
+        let mut buf = [0u16; 128];
+        for (dst, src) in buf.iter_mut().zip(name.encode_utf16()) {
+            *dst = src;
+        }
+        buf
+    }
+
+    #[test]
+    fn effective_vendor_sees_nvidia_behind_a_dxvk_amd_vendor_id() {
+        assert_eq!(effective_vendor(AMD_VENDOR_ID, &desc_utf16("NVIDIA GeForce RTX 4070 Ti")), Some(NVIDIA_VENDOR_ID));
+        assert_eq!(effective_vendor(NVIDIA_VENDOR_ID, &desc_utf16("NVIDIA GeForce RTX 4070 Ti")), Some(NVIDIA_VENDOR_ID));
+        assert_eq!(effective_vendor(AMD_VENDOR_ID, &desc_utf16("AMD Radeon RX 7900 XTX")), Some(AMD_VENDOR_ID));
+        assert_eq!(effective_vendor(INTEL_VENDOR_ID, &desc_utf16("Intel(R) Arc A770")), Some(INTEL_VENDOR_ID));
+        assert_eq!(effective_vendor(0, &desc_utf16("")), None);
+    }
+
+    #[test]
+    fn wine_no_sparse_defaults_on_for_wine_nvidia_and_unknown_vendor() {
+        for raw in [None, Some(""), Some("   ")] {
+            assert!(wine_no_sparse_for(raw, true, Some(NVIDIA_VENDOR_ID)), "raw={raw:?}");
+            assert!(wine_no_sparse_for(raw, true, None), "raw={raw:?}");
+            assert!(wine_no_sparse_for(raw, true, Some(0)), "raw={raw:?}");
+        }
+    }
+
+    #[test]
+    fn wine_no_sparse_defaults_off_for_wine_non_nvidia_and_native_windows() {
+        for raw in [None, Some(""), Some(" \t ")] {
+            assert!(!wine_no_sparse_for(raw, true, Some(AMD_VENDOR_ID)), "AMD raw={raw:?}");
+            assert!(!wine_no_sparse_for(raw, true, Some(INTEL_VENDOR_ID)), "Intel raw={raw:?}");
+            assert!(!wine_no_sparse_for(raw, true, Some(0x1414)), "WARP raw={raw:?}");
+            for vendor in [Some(NVIDIA_VENDOR_ID), Some(AMD_VENDOR_ID), Some(INTEL_VENDOR_ID), Some(0), None] {
+                assert!(!wine_no_sparse_for(raw, false, vendor), "native raw={raw:?} vendor={vendor:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn wine_no_sparse_honors_explicit_overrides() {
+        let vendors = [Some(NVIDIA_VENDOR_ID), Some(AMD_VENDOR_ID), Some(INTEL_VENDOR_ID), Some(0), None];
+        for wine in [false, true] {
+            for vendor in vendors {
+                for off in ["0", " 0 "] {
+                    assert!(
+                        !wine_no_sparse_for(Some(off), wine, vendor),
+                        "off={off:?} wine={wine} vendor={vendor:?}"
+                    );
+                }
+                for on in ["1", " 1 ", "true"] {
+                    assert!(
+                        wine_no_sparse_for(Some(on), wine, vendor),
+                        "on={on:?} wine={wine} vendor={vendor:?}"
+                    );
+                }
+            }
+        }
+    }
 }
