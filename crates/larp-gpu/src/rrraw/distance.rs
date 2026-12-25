@@ -6,12 +6,12 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use crate::host::HostList;
 
 use super::energy::{
-    ComputePass, OutputState, Prepared, ReadView, WriteView, cached_pass, check_extent,
+    ComputePass, OutputState, Prepared, ReadView, RootLayout, WriteView, cached_pass, check_extent,
     check_texture, groups, texture_desc,
 };
 use super::hit::{Matched, MismatchSlot, mismatch_ring};
 
-const ROOT: &str = "RootConstants(num32BitConstants=20, b0), DescriptorTable(SRV(t0, numDescriptors=6), UAV(u0, numDescriptors=2))";
+const ROOT: RootLayout = RootLayout::new(20, 6, 2);
 static PASS: OnceLock<Result<ComputePass, &'static str>> = OnceLock::new();
 
 fn pass() -> Result<&'static ComputePass, &'static str> {
@@ -180,7 +180,6 @@ groupshared float sm_hit[144];
 groupshared float sm_z[144];
 groupshared float3 sm_n[144];
 
-[RootSignature(RS)]
 [numthreads(8, 8, 1)]
 void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint3 id : SV_DispatchThreadID) {
     uint flat = gtid.y * 8u + gtid.x;
@@ -820,5 +819,10 @@ mod tests {
                 OutputState::Read,
             );
         }
+    }
+
+    #[test]
+    fn rrraw_distance_shader_avoids_embedded_root_signature_and_isfinite_intrinsic() {
+        crate::rrraw::energy::tests::assert_wine_d3dcompiler_hlsl("rrraw::distance", SOURCE);
     }
 }

@@ -8944,7 +8944,7 @@ cbuffer C : register(b0) { uint count; uint entries; uint bias; uint unused; };
 ByteAddressBuffer src : register(t0);
 ByteAddressBuffer table : register(t1);
 RWByteAddressBuffer outb : register(u0);
-RWByteAddressBuffer misses : register(u1);
+RWStructuredBuffer<uint> misses : register(u1);
 ByteAddressBuffer copies : register(t2);
 RWByteAddressBuffer arrayb : register(u2);
 bool before(uint2 a, uint2 b) { return a.y < b.y || (a.y == b.y && a.x < b.x); }
@@ -8982,7 +8982,7 @@ void main(uint3 id : SV_DispatchThreadID) {
             d3.x &= 0x00FFFFFFu;
             d3.zw = uint2(0u, 0u);
             uint was;
-            misses.InterlockedAdd(0, 1u, was);
+            InterlockedAdd(misses[0], 1u, was);
         }
     }
     outb.Store4(64u * i, d0);
@@ -9221,11 +9221,11 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint3 id : SV_D
 /// `dest` of u0, the threads stepping by `threads`.
 const COPY: &str = r"
 cbuffer C : register(b0) { uint source; uint dest; uint quads; uint threads; };
-RWByteAddressBuffer pool : register(u0);
+RWStructuredBuffer<uint4> pool : register(u0);
 [numthreads(64, 1, 1)]
 void main(uint3 id : SV_DispatchThreadID) {
     for (uint q = id.x; q < quads; q += threads) {
-        pool.Store4(dest + 16u * q, pool.Load4(source + 16u * q));
+        pool[(dest >> 4u) + q] = pool[(source >> 4u) + q];
     }
 }
 ";
@@ -10542,13 +10542,74 @@ mod live_parts_tests {
         assert_eq!(in_loop.matches("tf.Load4(").count(), 0);
         assert!(in_loop.contains("outb.Store4("));
 
-        // Compile both built-in cs_5_1 shaders via D3DCompile (-O3) to verify syntax and
-        // register bindings without needing a GPU device.
-        for (name, src) in [("TRIANGLES", TRIANGLES), ("TRIANGLES_F32_I16_NOTF", TRIANGLES_F32_I16_NOTF)] {
+        // Compile all built-in cs_5_1 RT passes via D3DCompile (-O3) to verify syntax and
+        // register bindings under both native FXC and Wine's builtin d3dcompiler_47.
+        for (name, src) in [
+            ("DECODE", super::DECODE),
+            ("POSITIONS", super::POSITIONS),
+            ("INSTANCES", super::INSTANCES),
+            ("TRIANGLES", TRIANGLES),
+            ("TRIANGLES_F32_I16_NOTF", TRIANGLES_F32_I16_NOTF),
+            ("COPY", super::COPY),
+        ] {
             let blob = compile_compute_blob(name, src).unwrap_or_else(|| panic!("{name} shader failed to compile"));
             // SAFETY: valid COM blob returned by D3DCompile.
             assert!(unsafe { blob.GetBufferSize() } > 0, "{name} blob empty");
         }
+    }
+
+    #[test]
+    fn copy_pass_copies_pool_quads_on_gpu() {
+        use super::{COPY, COPY_ROOT, pass};
+        use crate::hostmem::Pool;
+        use windows::Win32::Graphics::Direct3D12::*;
+
+        let Some(host) = crate::host::host() else {
+            eprintln!("skip: no D3D12 adapter available");
+            return;
+        };
+        let copy = pass(&host.device, "copies of positions", COPY, &COPY_ROOT)
+            .expect("COPY pass must compile and build PSO");
+        let (up, up_ptr) = host.upload_buffer(Pool::Bind, 128).expect("upload");
+        let uav = host.uav_buffer(Pool::Bind, 128).expect("pool uav");
+        let (rb, rb_ptr) = host.shared_buffer(Pool::Bind, 128).expect("readback");
+
+        let mut init = [0u32; 32];
+        // Source at byte 16..64 (3 quads = 12 u32s), dest at byte 64..112.
+        for i in 0..12u32 {
+            init[4 + i as usize] = 0xA500_0000 | (i + 1);
+        }
+        // SAFETY: `up_ptr` is mapped for 128 bytes.
+        unsafe { std::ptr::copy_nonoverlapping(init.as_ptr().cast::<u8>(), up_ptr, 128) };
+
+        let list = host.new_list().expect("copy test list");
+        list.mark_work();
+        // SAFETY: open list; all resources live until `wait_for_t4_test` completes.
+        unsafe {
+            let common = D3D12_RESOURCE_STATE_COMMON;
+            let cdest = D3D12_RESOURCE_STATE_COPY_DEST;
+            let uav_state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+            let csrc = D3D12_RESOURCE_STATE_COPY_SOURCE;
+            list.list.ResourceBarrier(&[crate::host::transition(&uav, common, cdest)]);
+            list.list.CopyBufferRegion(&uav, 0, &up, 0, 128);
+            list.list.ResourceBarrier(&[crate::host::transition(&uav, cdest, uav_state)]);
+            copy.bind(&list);
+            let constants = [16u32, 64u32, 3u32, 64u32];
+            list.list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
+            list.list.SetComputeRootUnorderedAccessView(1, uav.GetGPUVirtualAddress());
+            list.list.Dispatch(1, 1, 1);
+            list.list.ResourceBarrier(&[crate::host::transition(&uav, uav_state, csrc)]);
+            list.list.CopyBufferRegion(&rb, 0, &uav, 0, 128);
+            list.list.ResourceBarrier(&[crate::host::transition(&uav, csrc, common)]);
+        }
+        list.close();
+        host.wait_for_t4_test(&[&list]);
+
+        let mut out = [0u32; 32];
+        // SAFETY: `rb_ptr` is mapped for 128 bytes and GPU work has completed.
+        unsafe { std::ptr::copy_nonoverlapping(rb_ptr, out.as_mut_ptr().cast::<u8>(), 128) };
+        assert_eq!(&out[16..28], &init[4..16], "COPY must copy all 3 quads bit-for-bit");
+        assert_eq!(&out[28..32], &[0u32; 4], "COPY must not overwrite past dest range");
     }
 
     #[test]

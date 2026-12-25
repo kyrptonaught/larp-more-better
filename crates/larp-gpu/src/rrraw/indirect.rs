@@ -139,7 +139,6 @@ mod tests {
             r#"
                 cbuffer Location : register(b0) { uint x; };
                 RWTexture2D<uint> dst : register(u0);
-                [RootSignature(RS)]
                 [numthreads(1, 1, 1)]
                 void main() { dst[uint2(x, 0)] = 77; }
             "#,

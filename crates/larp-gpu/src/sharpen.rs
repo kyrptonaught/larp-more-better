@@ -1064,6 +1064,39 @@ mod tests {
     }
 
     #[test]
+    fn cas_shader_uses_ieee754_finite_check_without_isfinite_or_embedded_root_signature() {
+        for hdr in [false, true] {
+            let src = super::cas_source(hdr);
+            assert!(
+                !src.contains("[RootSignature("),
+                "CAS shader (hdr={hdr}) must not rely on embedded [RootSignature(...)]"
+            );
+            assert!(
+                !src.contains("isfinite("),
+                "CAS shader (hdr={hdr}) must not call HLSL isfinite()"
+            );
+            assert!(src.contains("CasIsFinite("));
+            assert!(src.contains("0x7F800000u"));
+        }
+    }
+
+    #[test]
+    fn cas_pass_builds_root_sig_and_pso_on_d3d12() {
+        let Some(host) = crate::host::host() else {
+            eprintln!("SKIPPED cas_pass_builds_root_sig_and_pso_on_d3d12: no D3D12 host");
+            return;
+        };
+        let root = super::root_signature(&host.device, super::Mode::Cas)
+            .expect("CAS root signature creation failed");
+        for hdr in [false, true] {
+            let _pso = super::make(&host.device, &root, super::Mode::Cas, hdr)
+                .unwrap_or_else(|e| panic!("CAS PSO creation failed (hdr={hdr}): {e}"));
+        }
+        // SAFETY: plain device health query.
+        assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
+    }
+
+    #[test]
     fn a_backend_failure_leaves_the_other_backend_running() {
         use super::{Failures, Mode, Scope};
         let nis_failed = Failures::new();

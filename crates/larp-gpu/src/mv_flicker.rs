@@ -1636,17 +1636,17 @@ fn uav_2d(format: DXGI_FORMAT) -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
     }
 }
 
-fn uav_raw_buffer(num_u32: u32) -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
+fn uav_structured_u32_buffer(num_u32: u32) -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
     D3D12_UNORDERED_ACCESS_VIEW_DESC {
-        Format: DXGI_FORMAT_R32_TYPELESS,
+        Format: DXGI_FORMAT_UNKNOWN,
         ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
         Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
             Buffer: D3D12_BUFFER_UAV {
                 FirstElement: 0,
                 NumElements: num_u32,
-                StructureByteStride: 0,
+                StructureByteStride: 4,
                 CounterOffsetInBytes: 0,
-                Flags: D3D12_BUFFER_UAV_FLAG_RAW,
+                Flags: D3D12_BUFFER_UAV_FLAG_NONE,
             },
         },
     }
@@ -1816,7 +1816,7 @@ pub(crate) fn record_present(
 
         let null_srv = srv_2d(DXGI_FORMAT_R16G16B16A16_FLOAT);
         let null_uav_tex = uav_2d(DXGI_FORMAT_R16G16B16A16_FLOAT);
-        let stats_uav = uav_raw_buffer((size_of::<StatsRaw>() / 4) as u32);
+        let stats_uav = uav_structured_u32_buffer((size_of::<StatsRaw>() / 4) as u32);
         let ld_uav = uav_2d(DXGI_FORMAT_R16G16B16A16_FLOAT);
         let mv_uav = uav_2d(DXGI_FORMAT_R16G16_FLOAT);
         let ld_srv = srv_2d(DXGI_FORMAT_R16G16B16A16_FLOAT);
@@ -2164,7 +2164,7 @@ pub(crate) fn inspect_hdr(
 
         let null_srv = srv_2d(DXGI_FORMAT_R16G16B16A16_FLOAT);
         let null_uav_tex = uav_2d(DXGI_FORMAT_R16G16B16A16_FLOAT);
-        let hdr_uav = uav_raw_buffer((size_of::<HdrStatsPair>() / 4) as u32);
+        let hdr_uav = uav_structured_u32_buffer((size_of::<HdrStatsPair>() / 4) as u32);
 
         let (in_base, in_gpu) = eng.shared.alloc_table();
         let (out_base, out_gpu) = eng.shared.alloc_table();

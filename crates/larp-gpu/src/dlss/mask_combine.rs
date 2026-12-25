@@ -39,8 +39,6 @@ const WRITE_MASK: u32 = 1 << 5;
 const WRITE_COLOR: u32 = 1 << 6;
 const RESPONSIVITY_MODE: u32 = 1 << 7;
 
-const ROOT: &str = "RootConstants(num32BitConstants=9, b0), DescriptorTable(SRV(t0, numDescriptors=3), UAV(u0, numDescriptors=2))";
-
 const SOURCE: &str = r#"
 cbuffer Constants : register(b0)
 {
@@ -69,14 +67,19 @@ Texture2D<float4> color_in : register(t2);
 RWTexture2D<float> mask_out : register(u0);
 RWTexture2D<float4> color_out : register(u1);
 
+bool larp_isfinite(float v)
+{
+    return (asuint(v) & 0x7F800000u) != 0x7F800000u;
+}
+
 float clean_mask(float v)
 {
-    return isfinite(v) ? saturate(v) : 0.0;
+    return larp_isfinite(v) ? saturate(v) : 0.0;
 }
 
 float clean_hdr(float v)
 {
-    return (isfinite(v) && v > 0.0) ? min(v, 65000.0) : 0.0;
+    return (larp_isfinite(v) && v > 0.0) ? min(v, 65000.0) : 0.0;
 }
 
 float hdr_luma(float4 c)
@@ -85,7 +88,6 @@ float hdr_luma(float4 c)
     return dot(rgb, float3(0.2126, 0.7152, 0.0722));
 }
 
-[RootSignature(LARP_MASK_ROOT)]
 [numthreads(8, 8, 1)]
 void larp_dlss_mask_combine(uint3 id : SV_DispatchThreadID)
 {
@@ -100,7 +102,7 @@ void larp_dlss_mask_combine(uint3 id : SV_DispatchThreadID)
         float3 rgb = float3(clean_hdr(c.x), clean_hdr(c.y), clean_hdr(c.z));
         if ((flags & WRITE_COLOR) != 0u)
         {
-            float alpha = isfinite(c.w) ? saturate(c.w) : 1.0;
+            float alpha = larp_isfinite(c.w) ? saturate(c.w) : 1.0;
             color_out[id.xy] = float4(rgb, alpha);
         }
         if ((flags & USE_COLOR_FIREFLY) != 0u)
@@ -166,7 +168,7 @@ void larp_dlss_mask_combine(uint3 id : SV_DispatchThreadID)
 "#;
 
 pub(super) fn source() -> String {
-    format!("#define LARP_MASK_ROOT \"{ROOT}\"\n{SOURCE}")
+    SOURCE.to_owned()
 }
 
 /// Output format for the RR mask pass (`R8_UNORM` for `bias`, `R16_FLOAT` for `responsivity`).
@@ -293,23 +295,50 @@ fn make_for_device(device: &ID3D12Device) -> Option<Pass> {
             return None;
         }
     };
-    // SAFETY: bytecode contains embedded root signature.
-    let made = unsafe {
-        device
-            .CreateRootSignature::<ID3D12RootSignature>(0, &code)
-            .and_then(|root| {
-                let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
-                    pRootSignature: std::mem::transmute_copy(&root),
-                    CS: D3D12_SHADER_BYTECODE {
-                        pShaderBytecode: code.as_ptr().cast(),
-                        BytecodeLength: code.len(),
-                    },
-                    ..Default::default()
-                };
-                let pso = device.CreateComputePipelineState::<ID3D12PipelineState>(&desc)?;
-                Ok(Pass { root, pso })
-            })
-    };
+    let ranges = [
+        D3D12_DESCRIPTOR_RANGE {
+            RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
+            NumDescriptors: 3,
+            BaseShaderRegister: 0,
+            RegisterSpace: 0,
+            OffsetInDescriptorsFromTableStart: D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND,
+        },
+        D3D12_DESCRIPTOR_RANGE {
+            RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_UAV,
+            NumDescriptors: 2,
+            BaseShaderRegister: 0,
+            RegisterSpace: 0,
+            OffsetInDescriptorsFromTableStart: D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND,
+        },
+    ];
+    let params = [
+        crate::host::root_param_constants(0, 9),
+        D3D12_ROOT_PARAMETER {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+            Anonymous: D3D12_ROOT_PARAMETER_0 {
+                DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE {
+                    NumDescriptorRanges: ranges.len() as u32,
+                    pDescriptorRanges: ranges.as_ptr(),
+                },
+            },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+        },
+    ];
+    let made = crate::host::root_signature_from_params(device, &params).and_then(|root| {
+        // SAFETY: `desc` points at live root signature and shader bytecode for the call.
+        unsafe {
+            let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::transmute_copy(&root),
+                CS: D3D12_SHADER_BYTECODE {
+                    pShaderBytecode: code.as_ptr().cast(),
+                    BytecodeLength: code.len(),
+                },
+                ..Default::default()
+            };
+            let pso = device.CreateComputePipelineState::<ID3D12PipelineState>(&desc)?;
+            Ok(Pass { root, pso })
+        }
+    });
     match made {
         Ok(pass) => Some(pass),
         Err(e) => {
@@ -1586,5 +1615,44 @@ mod tests {
             acquire_pool_slot(&pool, [3840, 2160], DXGI_FORMAT_R11G11B10_FLOAT, 2, 1, |_| None);
         assert_eq!(t_none, None);
         assert_eq!(retired.len(), 1);
+    }
+
+    fn has_bare_isfinite(src: &str) -> bool {
+        let bytes = src.as_bytes();
+        let needle = "isfinite(";
+        let mut start = 0;
+        while let Some(rel) = src[start..].find(needle) {
+            let idx = start + rel;
+            let prev_is_ident =
+                idx > 0 && (bytes[idx - 1].is_ascii_alphanumeric() || bytes[idx - 1] == b'_');
+            if !prev_is_ident {
+                return true;
+            }
+            start = idx + needle.len();
+        }
+        false
+    }
+
+    #[test]
+    fn mask_combine_shader_avoids_embedded_root_signature_and_isfinite_intrinsic() {
+        let s = source();
+        assert!(!s.contains("[RootSignature("));
+        assert!(!has_bare_isfinite(&s), "mask_combine shader must not call HLSL isfinite()");
+        assert!(s.contains("larp_isfinite("));
+        assert!(s.contains("0x7F800000u"));
+    }
+
+    #[test]
+    fn mask_combine_pass_builds_on_d3d12() {
+        let Some(host) = crate::host::host() else {
+            eprintln!("SKIPPED mask_combine_pass_builds_on_d3d12: no D3D12 host");
+            return;
+        };
+        assert!(
+            make_for_device(&host.device).is_some(),
+            "dlss::mask_combine RootSig + PSO creation failed"
+        );
+        // SAFETY: plain device health query.
+        assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
     }
 }

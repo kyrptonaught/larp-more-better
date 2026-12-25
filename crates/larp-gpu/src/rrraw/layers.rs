@@ -4,8 +4,8 @@ use windows::Win32::Graphics::Direct3D12::{D3D12_SHADER_RESOURCE_VIEW_DESC, ID3D
 use windows::Win32::Graphics::Dxgi::Common::*;
 
 use super::energy::{
-    ComputePass, OutputState, PACKING, PackedTarget, Prepared, ReadView, WriteView, cached_pass,
-    check_extent, check_texture, groups, packed_outputs, tint_flags, title_view,
+    ComputePass, OutputState, PACKING, PackedTarget, Prepared, ReadView, RootLayout, WriteView,
+    cached_pass, check_extent, check_texture, groups, packed_outputs, tint_flags, title_view,
 };
 
 #[derive(Clone, Copy)]
@@ -22,7 +22,7 @@ pub(crate) struct Inputs<'a> {
     pub owner_srv: Option<D3D12_SHADER_RESOURCE_VIEW_DESC>,
 }
 
-const ROOT: &str = "RootConstants(num32BitConstants=4, b0), DescriptorTable(SRV(t0, numDescriptors=2), UAV(u0, numDescriptors=2))";
+const ROOT: RootLayout = RootLayout::new(4, 2, 2);
 static PASS: OnceLock<Result<ComputePass, &'static str>> = OnceLock::new();
 
 fn pass() -> Result<&'static ComputePass, &'static str> {
@@ -165,7 +165,6 @@ Texture2D<uint> owners : register(t1);
 RWTexture2D<uint> lit : register(u0);
 RWTexture2D<uint> second_lit : register(u1);
 
-[RootSignature(RS)]
 [numthreads(8, 8, 1)]
 void main(uint3 id : SV_DispatchThreadID) {
     if (any(id.xy >= extent)) return;
@@ -379,5 +378,10 @@ mod tests {
         for (reads, expected) in results {
             assert!(reads.iter().all(|read| read.u32_words() == [expected]));
         }
+    }
+
+    #[test]
+    fn rrraw_layers_shader_avoids_embedded_root_signature_and_isfinite_intrinsic() {
+        crate::rrraw::energy::tests::assert_wine_d3dcompiler_hlsl("rrraw::layers", SOURCE);
     }
 }

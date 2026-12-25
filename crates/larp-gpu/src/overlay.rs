@@ -784,7 +784,6 @@ mod blend {
     use crate::host::{Host, transition};
 
     const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=8, b0), SRV(t0)"
 cbuffer Set : register(b0) { uint left; uint top; uint pitch; uint linear_light; uint wide; uint high; uint pq; float paper_white; };
 ByteAddressBuffer picture : register(t0);
 static const float PQ_M1 = 0.1593017578125, PQ_M2 = 78.84375;
@@ -794,11 +793,9 @@ static const float3x3 BT709_TO_BT2020 = {
     0.0690973, 0.9195404, 0.0113623,
     0.0163914, 0.0880133, 0.8955953,
 };
-[RootSignature(RS)]
 float4 corner(uint i : SV_VertexID) : SV_Position {
     return float4(float(i & 1) * 4.0 - 1.0, float(i >> 1) * 4.0 - 1.0, 0.0, 1.0);
 }
-[RootSignature(RS)]
 float4 shade(float4 at : SV_Position) : SV_Target {
     // Kept inside the picture: helper lanes past its edge must not read
     // outside the buffer (a root view has no bounds check).
@@ -839,8 +836,13 @@ float4 shade(float4 at : SV_Position) : SV_Target {
             let made = || -> windows::core::Result<Pass> {
                 let vs = crate::host::compile(SOURCE, s!("corner"), s!("vs_5_1"))?;
                 let ps = crate::host::compile(SOURCE, s!("shade"), s!("ps_5_1"))?;
-                // SAFETY: the root signature is inside the pixel shader.
-                let root: ID3D12RootSignature = unsafe { host.device.CreateRootSignature(0, &ps[..])? };
+                let root = crate::host::root_signature_from_params(
+                    &host.device,
+                    &[
+                        crate::host::root_param_constants(0, 8),
+                        crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_SRV, 0),
+                    ],
+                )?;
                 Ok(Pass { root, vs, ps, made: Mutex::default() })
             };
             made().inspect_err(|e| tracing::warn!(error = %e, "overlay: no blend pass, the menu is drawn solid")).ok()
@@ -971,6 +973,36 @@ float4 shade(float4 at : SV_Position) : SV_Target {
             list.ResourceBarrier(&[transition(back, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_DEST)]);
         }
         true
+    }
+
+    #[test]
+    fn overlay_blend_shader_avoids_embedded_root_signature_and_compiles() {
+        assert!(!SOURCE.contains("[RootSignature("));
+        assert!(!SOURCE.contains("#define RS"));
+        assert!(!SOURCE.contains("isfinite("));
+        let vs = crate::host::compile(SOURCE, s!("corner"), s!("vs_5_1"))
+            .expect("overlay::blend VS compile failed");
+        let ps = crate::host::compile(SOURCE, s!("shade"), s!("ps_5_1"))
+            .expect("overlay::blend PS compile failed");
+        assert!(!vs.is_empty() && !ps.is_empty());
+    }
+
+    #[test]
+    fn overlay_blend_pass_builds_on_d3d12() {
+        let Some(host) = crate::host::host() else {
+            eprintln!("SKIPPED overlay_blend_pass_builds_on_d3d12: no D3D12 host");
+            return;
+        };
+        assert!(
+            ready(host, DXGI_FORMAT_R8G8B8A8_UNORM),
+            "overlay::blend RootSig + PSO creation failed for R8G8B8A8_UNORM"
+        );
+        assert!(
+            ready(host, DXGI_FORMAT_R16G16B16A16_FLOAT),
+            "overlay::blend RootSig + PSO creation failed for R16G16B16A16_FLOAT"
+        );
+        // SAFETY: plain device health query.
+        assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
     }
 }
 
