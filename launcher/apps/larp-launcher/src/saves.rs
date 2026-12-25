@@ -346,9 +346,16 @@ pub fn backup_saves_with_prefix(
     let slug = format!("{prefix}{}", timestamp_slug());
     let mut dst = backups_root.join(&slug);
     let mut n = 1u32;
-    while dst.exists() {
-        dst = backups_root.join(format!("{slug}-{n}"));
-        n += 1;
+    loop {
+        match fs::create_dir(&dst) {
+            Ok(()) => break,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                ensure!(n <= 10_000, "Too many save backups for timestamp {slug}");
+                dst = backups_root.join(format!("{slug}-{n}"));
+                n += 1;
+            }
+            Err(e) => return Err(e.into()),
+        }
     }
     let (mut copied, mut skipped, mut bytes) = (0, 0, 0);
     copy_tree_no_links(
@@ -1226,6 +1233,54 @@ mod tests {
             b"wrapped-zip-save"
         );
         assert!(!root.join("data/1234ABCD/saves/my-backup").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn concurrent_backups_with_same_prefix_create_distinct_intact_dirs() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let root = fresh_root(d.path(), "lmb-race")?;
+        let saves = root.join("data").join(TID).join("saves");
+        seed(&saves)?;
+        let expected = files(&saves)?;
+
+        const THREADS: usize = 8;
+        const ITERS: usize = 2;
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(THREADS));
+        let created = std::sync::Mutex::new(Vec::with_capacity(THREADS * ITERS));
+
+        std::thread::scope(|s| {
+            for _ in 0..THREADS {
+                let root = &root;
+                let barrier = &barrier;
+                let created = &created;
+                s.spawn(move || {
+                    barrier.wait();
+                    for _ in 0..ITERS {
+                        let dst = backup_saves_with_prefix(root, TID, "race-")
+                            .expect("concurrent backup should succeed")
+                            .expect("non-empty saves should produce backup");
+                        created.lock().unwrap().push(dst);
+                    }
+                });
+            }
+        });
+
+        let dirs = created.into_inner().unwrap();
+        assert_eq!(dirs.len(), THREADS * ITERS);
+        let unique: BTreeSet<PathBuf> = dirs.iter().cloned().collect();
+        assert_eq!(unique.len(), THREADS * ITERS);
+        assert_eq!(list_backups(&root, TID)?.len(), THREADS * ITERS);
+        for dir in &unique {
+            assert!(
+                dir.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("race-")),
+                "unexpected backup name: {}",
+                dir.display()
+            );
+            assert_eq!(files(dir)?, expected);
+        }
         Ok(())
     }
 }

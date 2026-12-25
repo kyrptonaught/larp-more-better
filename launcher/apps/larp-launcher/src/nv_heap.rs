@@ -176,6 +176,40 @@ pub fn profile_dir() -> Result<PathBuf> {
     .context("missing user profile")?;
     Ok(PathBuf::from(root).join("LarpLauncher/nv-profile"))
 }
+fn is_io_lock_contention(io: &std::io::Error) -> bool {
+    io.kind() == std::io::ErrorKind::WouldBlock
+        || (cfg!(windows) && matches!(io.raw_os_error(), Some(32 | 33)))
+}
+fn is_lock_contention(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        if let Some(try_err) = cause.downcast_ref::<std::fs::TryLockError>() {
+            match try_err {
+                std::fs::TryLockError::WouldBlock => true,
+                std::fs::TryLockError::Error(io) => is_io_lock_contention(io),
+            }
+        } else if let Some(io) = cause.downcast_ref::<std::io::Error>() {
+            is_io_lock_contention(io)
+        } else {
+            false
+        }
+    })
+}
+/// Must outlast fix_once: the elevated nvprofile run (30 s wait) plus its query (10 s bound) all hold .heap.lock.
+const HEAP_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(45);
+fn lock_heap(dir: &Path) -> Result<fs::File> {
+    clean(dir)?;
+    fs::create_dir_all(dir)?;
+    let deadline = std::time::Instant::now() + HEAP_LOCK_WAIT;
+    loop {
+        match lock(dir, ".heap.lock") {
+            Ok(file) => return Ok(file),
+            Err(err) if is_lock_contention(&err) && std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
 impl Record {
     fn path(&self, dir: &Path) -> PathBuf {
         dir.join(format!(
@@ -200,6 +234,7 @@ impl Record {
             matches!(target, None | Some(1024 | 2048)),
             "Unsupported NVIDIA shader heap target: {target:?} (expected 1024 or 2048 MiB)"
         );
+        let _guard = lock_heap(dir)?;
         let mut r = Record {
             adapter_id: adapter.into(),
             driver: driver.into(),
@@ -278,6 +313,8 @@ impl Record {
             matches!(target_mb, 1024 | 2048),
             "Unsupported NVIDIA shader heap target: {target_mb} MiB (expected 1024 or 2048)"
         );
+        let _guard = lock_heap(dir)?;
+        self.reload_from_disk(dir)?;
         let mut changed = false;
         if !matches!(self.target, 1024 | 2048) {
             self.target = target_mb;
@@ -293,6 +330,11 @@ impl Record {
         Ok(())
     }
     pub fn decline(&mut self, dir: &Path) -> Result<()> {
+        let _guard = lock_heap(dir)?;
+        self.reload_from_disk(dir)?;
+        if self.state == State::Declined {
+            return Ok(());
+        }
         ensure!(
             self.state == State::Offer,
             "Cannot decline NVIDIA shader heap offer in state {:?}",
@@ -340,7 +382,7 @@ impl Record {
             "NVIDIA shader heap is already at least {} MiB",
             self.target
         );
-        let _guard = lock(dir, ".heap.lock")?;
+        let _guard = lock_heap(dir)?;
         let p = self.path(dir);
         if p.try_exists()? {
             let current: Self = parse(&read(&p, 8192)?)?;
@@ -985,6 +1027,116 @@ mod tests {
         assert!(
             Record::observe(dir, "rtx5090", "621.47", "larp.exe", Some(4096), Some(4096)).is_err()
         );
+    }
+    #[test]
+    fn is_lock_contention_matches_expected_errors() {
+        assert!(is_lock_contention(&anyhow::Error::new(
+            std::fs::TryLockError::WouldBlock
+        )));
+        assert!(is_lock_contention(&anyhow::Error::new(
+            std::fs::TryLockError::Error(std::io::Error::from(std::io::ErrorKind::WouldBlock))
+        )));
+        let wrapped = Err::<(), _>(std::io::Error::from(std::io::ErrorKind::WouldBlock))
+            .context("lock busy")
+            .unwrap_err();
+        assert!(is_lock_contention(&wrapped));
+        assert!(!is_lock_contention(&anyhow::Error::new(
+            std::io::Error::from(std::io::ErrorKind::PermissionDenied)
+        )));
+        assert!(!is_lock_contention(&anyhow::Error::new(
+            std::io::Error::from(std::io::ErrorKind::NotFound)
+        )));
+        assert!(!is_lock_contention(&anyhow::anyhow!("unrelated error")));
+        #[cfg(windows)]
+        {
+            for code in [32, 33] {
+                assert!(is_lock_contention(&anyhow::Error::new(
+                    std::io::Error::from_raw_os_error(code)
+                )));
+                assert!(is_lock_contention(&anyhow::Error::new(
+                    std::fs::TryLockError::Error(std::io::Error::from_raw_os_error(code))
+                )));
+            }
+            assert!(!is_lock_contention(&anyhow::Error::new(
+                std::io::Error::from_raw_os_error(5)
+            )));
+        }
+        #[cfg(not(windows))]
+        {
+            for code in [32, 33] {
+                assert!(!is_lock_contention(&anyhow::Error::new(
+                    std::io::Error::from_raw_os_error(code)
+                )));
+            }
+        }
+    }
+    #[test]
+    fn observe_and_decline_race_preserves_declined() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path().to_path_buf();
+        let seed =
+            Record::observe(&dir, "gpu-lock", "driver", "larp.exe", Some(2048), Some(512)).unwrap();
+        assert_eq!(seed.state, State::Offer);
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+        let declined = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        std::thread::scope(|s| {
+            for tid in 0..8usize {
+                let dir = &dir;
+                let barrier = &barrier;
+                let declined = &declined;
+                let mut rec = seed.clone();
+                s.spawn(move || {
+                    barrier.wait();
+                    for _ in 0..16 {
+                        if tid.is_multiple_of(2) {
+                            rec.decline(dir).unwrap();
+                            declined.store(true, std::sync::atomic::Ordering::Release);
+                        } else {
+                            let _ = Record::observe(
+                                dir,
+                                "gpu-lock",
+                                "driver",
+                                "larp.exe",
+                                Some(2048),
+                                Some(512),
+                            )
+                            .unwrap();
+                        }
+                    }
+                });
+            }
+        });
+        assert!(declined.load(std::sync::atomic::Ordering::Acquire));
+        let final_rec =
+            Record::observe(&dir, "gpu-lock", "driver", "larp.exe", Some(2048), Some(512)).unwrap();
+        assert_eq!(final_rec.state, State::Declined);
+    }
+    #[test]
+    fn repair_target_reloads_under_lock_and_preserves_declined() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path();
+        let mut stale =
+            Record::observe(dir, "rtx4080", "590.00", "larp.exe", None, None).unwrap();
+        assert_eq!((stale.state, stale.target), (State::Unknown, 0));
+
+        let mut offer =
+            Record::observe(dir, "rtx4080", "590.00", "larp.exe", Some(2048), Some(512)).unwrap();
+        offer.decline(dir).unwrap();
+        // Calling decline a second time is idempotent.
+        offer.decline(dir).unwrap();
+        assert_eq!(offer.state, State::Declined);
+
+        // Stale Unknown/0 copy must reload the Declined state under lock instead of clobbering it.
+        stale.repair_target(dir, 2048).unwrap();
+        assert_eq!((stale.state, stale.target), (State::Declined, 2048));
+        let on_disk =
+            Record::observe(dir, "rtx4080", "590.00", "larp.exe", Some(2048), Some(512)).unwrap();
+        assert_eq!(on_disk.state, State::Declined);
+
+        // Declining a non-Offer/non-Declined record (e.g. Adequate) still fails.
+        let mut adequate =
+            Record::observe(dir, "rtx4090", "590.00", "larp.exe", Some(2048), Some(2048)).unwrap();
+        assert!(adequate.decline(dir).is_err());
     }
 }
 

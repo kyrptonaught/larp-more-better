@@ -317,6 +317,7 @@ pub(crate) enum UpdateCheckState {
     Skipped(String),
     Failed(String),
 }
+#[cfg_attr(not(windows), allow(dead_code))]
 struct HeapReading {
     dir: PathBuf,
     gpu: String,
@@ -325,6 +326,7 @@ struct HeapReading {
     target: u32,
     value: Option<u32>,
 }
+#[cfg_attr(not(windows), allow(dead_code))]
 impl HeapReading {
     fn record(self) -> Result<nv_heap::Record> {
         nv_heap::Record::observe(
@@ -413,7 +415,7 @@ pub struct AppState {
     wine: bool,
     large_pages: large_pages::LargePageStatus,
     large_pages_note: Option<LargePageNotice>,
-    probe: Option<std::thread::JoinHandle<Result<HeapReading>>>,
+    probe: Option<std::thread::JoinHandle<Result<nv_heap::Record>>>,
     snapshots: Vec<store::SnapshotInfo>,
     save_sources: Vec<saves::SaveSource>,
     backups: Vec<PathBuf>,
@@ -727,14 +729,15 @@ impl AppState {
             match std::thread::Builder::new().spawn(move || {
                 let dir = nv_heap::profile_dir().context("Cannot access NVIDIA profile folder")?;
                 let v = probe.context("NVIDIA profile unavailable")?.query()?;
-                Ok(HeapReading {
+                HeapReading {
                     dir,
                     gpu,
                     driver,
                     leaf,
                     target,
                     value: v,
-                })
+                }
+                .record()
             }) {
                 Ok(p) => s.probe = Some(p),
                 Err(e) => s.heap_status = format!("Cannot start NVIDIA profile check · {e}"),
@@ -1718,7 +1721,6 @@ impl AppState {
                 .unwrap()
                 .join()
                 .unwrap_or_else(|_| Err(anyhow::anyhow!("NVIDIA profile check stopped")))
-                .and_then(HeapReading::record)
             {
                 Ok(r) => self.heap = Some(r),
                 Err(e) => {
