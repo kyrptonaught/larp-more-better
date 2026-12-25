@@ -13,6 +13,8 @@
 | `larp.exe zip-logs` | Bundles `logs/*.log`, `options.ini`, `controls.ini`, `crashes.log`, and `settings.ini` into `Larp\logs\larp-logs-<timestamp>.zip` with your Windows username stripped out. |
 | `larp.exe config` | Displays active `LARP_GAME_DIR`, `LARP_CACHE_DIR`, and `LARP_DATA_DIR` paths. |
 
+Under Wine/Proton the `nv-profile` setting does not apply (it belongs to NVIDIA's Windows D3D12 driver, and D3D12 is vkd3d-proton there): the status command says so, `--mb` and `--remove` are refused, and a launch neither checks nor asks for it.
+
 ---
 
 ## 2. Environment Variables (`LARP_*`)

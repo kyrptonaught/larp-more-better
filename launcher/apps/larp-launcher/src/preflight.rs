@@ -622,6 +622,20 @@ pub fn parse_pipelines_in_flight(text: &str) -> Vec<String> {
 
 /// Decode a non-zero game exit code and inspect `logs/pipelines-in-flight.txt`
 /// to produce an actionable recovery card for Stage 2 UI.
+/// What to check after a device removal: under Wine/Proton the NVIDIA shader
+/// heap does not apply.
+fn removed_summary(wine: bool) -> String {
+    let heap = if wine {
+        String::new()
+    } else {
+        format!("NVIDIA shader heap (>= {MIN_NV_HEAP_MIB} MiB) and ")
+    };
+    format!(
+        "The GPU driver reset or timed out. Check your {heap}GPU driver (>= {}.{:02}), or clear the shader cache.",
+        MIN_NVIDIA_DRIVER.0, MIN_NVIDIA_DRIVER.1
+    )
+}
+
 pub fn decode_crash(exit_code: i32, root: &Path) -> CrashDiagnosis {
     let code = exit_code as u32;
     let code_hex = format!("0x{code:08X}");
@@ -635,10 +649,7 @@ pub fn decode_crash(exit_code: i32, root: &Path) -> CrashDiagnosis {
     let (title, summary, mut actions) = match code {
         0x887A0005 | 0x887A0006 => (
             "GPU Device Removed / Hung (DXGI)".to_string(),
-            format!(
-                "The GPU driver reset or timed out. Check your NVIDIA shader heap (>= {MIN_NV_HEAP_MIB} MiB) and GPU driver (>= {}.{:02}), or clear the shader cache.",
-                MIN_NVIDIA_DRIVER.0, MIN_NVIDIA_DRIVER.1
-            ),
+            removed_summary(nv_heap::on_wine()),
             vec![
                 CrashAction::FixNvidiaHeap,
                 CrashAction::ClearShaderCache,
@@ -1113,10 +1124,14 @@ mod tests {
             assert_eq!(check.action, None, "{adequate}");
         }
         let dxgi = decode_crash(0x887A0005u32 as i32, root);
-        assert!(
-            dxgi.summary.contains("shader heap (>= 2048 MiB)"),
-            "{}",
-            dxgi.summary
+        assert_eq!(dxgi.summary, removed_summary(nv_heap::on_wine()));
+        assert_eq!(
+            removed_summary(false),
+            "The GPU driver reset or timed out. Check your NVIDIA shader heap (>= 2048 MiB) and GPU driver (>= 576.00), or clear the shader cache."
+        );
+        assert_eq!(
+            removed_summary(true),
+            "The GPU driver reset or timed out. Check your GPU driver (>= 576.00), or clear the shader cache."
         );
         Ok(())
     }

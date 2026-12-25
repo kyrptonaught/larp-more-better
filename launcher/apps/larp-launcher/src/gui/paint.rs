@@ -1509,7 +1509,10 @@ impl AppState {
         p.hit(id, Part::Button, r);
         self.mark(p, id, r);
     }
-    fn heap_line(&self) -> String {
+    pub(super) fn heap_line(&self) -> String {
+        if self.wine && self.hw.vendor == Some(0x10de) {
+            return nv_heap::WINE_NOTE.into();
+        }
         match &self.heap {
             Some(r) => match r.state {
                 nv_heap::State::Offer => format!(

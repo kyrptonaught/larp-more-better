@@ -1134,6 +1134,25 @@ fn crash_page_decodes_device_removed_with_hashes() -> Result<()> {
 }
 
 #[test]
+fn under_wine_the_shader_heap_is_not_offered() -> Result<()> {
+    let d = tempfile::tempdir()?;
+    let mut a = app(d.path())?;
+    let opened = AppState::open(d.path(), d.path().join("art"), true)?;
+    assert_eq!(opened.wine, nv_heap::on_wine());
+    a.hw.vendor = Some(0x10de);
+    a.crash = Some(preflight::decode_crash(0x887A0005_u32 as i32, d.path()));
+    assert!(a.crash_fixes().contains(&Fix::Heap));
+    assert_ne!(a.heap_line(), nv_heap::WINE_NOTE);
+    a.wine = true;
+    assert!(!a.crash_fixes().contains(&Fix::Heap));
+    assert_eq!(a.heap_line(), nv_heap::WINE_NOTE);
+    let refused = a.activate(HEAP, 1, None).unwrap_err().to_string();
+    assert!(refused.contains(nv_heap::WINE_NOTE), "{refused}");
+    assert!(!a.busy(), "nothing was started");
+    Ok(())
+}
+
+#[test]
 fn crash_page_offers_v3_for_illegal_instruction() -> Result<()> {
     let d = tempfile::tempdir()?;
     let mut a = app(d.path())?;

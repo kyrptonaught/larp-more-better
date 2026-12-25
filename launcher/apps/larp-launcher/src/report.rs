@@ -12,6 +12,7 @@ const MAX_CACHE_WALK: usize = 20_000;
 
 pub fn decode(code: u32) -> &'static str {
     match code {
+        0x887a0005 if crate::nv_heap::on_wine() => "Graphics device removed. Check GPU driver.",
         0x887a0005 => "Graphics device removed. Check GPU driver and NVIDIA shader heap size.",
         0x887a0006 => "Graphics device hung. Try a clean session without frame generation or mods.",
         0xc0000005 => "Access violation. Try the last working settings.",

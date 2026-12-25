@@ -1886,6 +1886,19 @@ pub(crate) fn removal_context() -> String {
     text
 }
 
+/// The line for a removal with no list in flight and no fault. The shader
+/// heap is a setting of NVIDIA's Windows driver, which vkd3d-proton does not
+/// read, so it is not named under Wine.
+fn removed_outside_lists(own: &str, wine: bool) -> String {
+    let mut line = "; no list was in flight and no page fault: the device was removed outside our command \
+                    lists"
+        .to_owned();
+    if !wine {
+        line.push_str(&format!(" (on NVIDIA check the shader heap: {own} nv-profile)"));
+    }
+    line
+}
+
 const REPORT_LOCK_TRIES: usize = 64;
 
 pub(crate) fn try_lock_for_report<T>(lock: &Mutex<T>) -> Option<std::sync::MutexGuard<'_, T>> {
@@ -1901,7 +1914,20 @@ pub(crate) fn try_lock_for_report<T>(lock: &Mutex<T>) -> Option<std::sync::Mutex
 
 #[cfg(test)]
 mod removal_report_lock_tests {
-    use super::{Mutex, removal_context, try_lock_for_report};
+    use super::{Mutex, removal_context, removed_outside_lists, try_lock_for_report};
+
+    #[test]
+    fn the_shader_heap_is_named_on_windows_only() {
+        assert_eq!(
+            removed_outside_lists("larp-znver5.exe", false),
+            "; no list was in flight and no page fault: the device was removed outside our command \
+             lists (on NVIDIA check the shader heap: larp-znver5.exe nv-profile)"
+        );
+        assert_eq!(
+            removed_outside_lists("larp.exe", true),
+            "; no list was in flight and no page fault: the device was removed outside our command lists"
+        );
+    }
 
     #[test]
     fn report_lock_gives_up_on_a_held_lock_and_reads_a_poisoned_one() {
@@ -16516,10 +16542,7 @@ impl Host {
                     .ok()
                     .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
                     .unwrap_or_else(|| "larp.exe".to_owned());
-                text.push_str(&format!(
-                    "; no list was in flight and no page fault: the device was removed outside our command \
-                     lists (on NVIDIA check the shader heap: {own} nv-profile)"
-                ));
+                text.push_str(&removed_outside_lists(&own, on_wine()));
             }
             let mut plain = crumbs.pHeadAutoBreadcrumbNode;
             while let Some(p) = plain.as_ref() {
@@ -20829,14 +20852,14 @@ unsafe extern "system" {
     ) -> i32;
 }
 
-/// Whether we run under Wine (ntdll exports `wine_get_version`).
 /// Whether the initialized host device reports a Unified Memory Architecture,
 /// without initializing D3D12 if it is not yet ready.
 pub(crate) fn is_uma_if_ready() -> bool {
     HOST.get().and_then(Option::as_ref).is_some_and(Host::is_uma)
 }
 
-pub(crate) fn on_wine() -> bool {
+/// Whether we run under Wine (ntdll exports `wine_get_version`).
+pub fn on_wine() -> bool {
     static WINE: OnceLock<bool> = OnceLock::new();
     *WINE.get_or_init(|| {
         use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};

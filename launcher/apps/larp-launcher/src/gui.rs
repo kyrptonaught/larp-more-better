@@ -409,6 +409,8 @@ pub struct AppState {
     include_save: bool,
     heap: Option<nv_heap::Record>,
     heap_status: String,
+    /// Under Wine/Proton the shader heap is neither read, required nor offered.
+    wine: bool,
     large_pages: large_pages::LargePageStatus,
     large_pages_note: Option<LargePageNotice>,
     probe: Option<std::thread::JoinHandle<Result<HeapReading>>>,
@@ -582,6 +584,7 @@ impl AppState {
                 "Requires a supported NVIDIA graphics card"
             }
             .into(),
+            wine: nv_heap::on_wine(),
             hw,
             banner,
             cfg,
@@ -709,6 +712,7 @@ impl AppState {
         s.passive_update_check(std::env::var_os(updater::EXTERNAL_UPDATER_VAR).as_deref());
         #[cfg(windows)]
         if !smoke
+            && !s.wine
             && let Some(r) = &s.release
             && s.banner.is_none()
             && let Some(target) = nv_heap::target(s.hw.vendor, s.hw.dedicated_mib)
@@ -2478,7 +2482,10 @@ impl AppState {
     pub(crate) fn crash_fixes(&self) -> Vec<Fix> {
         self.crash
             .as_ref()
-            .map(|d| launching::fixes(d, !matches!(self.hw.vendor_name(), "amd" | "intel")))
+            .map(|d| {
+                let heap = !self.wine && !matches!(self.hw.vendor_name(), "amd" | "intel");
+                launching::fixes(d, heap)
+            })
             .unwrap_or_default()
     }
     fn crash_fix(&mut self, fix: Fix) -> Result<Action> {
@@ -3416,6 +3423,7 @@ impl AppState {
                     })?))
                 })?;
             }
+            HEAP if self.wine => bail!("NVIDIA shader heap · {}", nv_heap::WINE_NOTE),
             #[cfg(windows)]
             HEAP => {
                 ensure!(self.writable(), "Read only");

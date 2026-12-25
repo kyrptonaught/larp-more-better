@@ -141,12 +141,12 @@ impl Fix {
     }
 }
 
-pub(crate) fn fixes(diag: &CrashDiagnosis, nvidia: bool) -> Vec<Fix> {
+pub(crate) fn fixes(diag: &CrashDiagnosis, heap: bool) -> Vec<Fix> {
     let mut out = vec![];
     if diag.mods_active {
         out.push(Fix::CleanLaunch);
     }
-    if nvidia {
+    if heap {
         out.push(Fix::Heap);
     }
     if !diag.faulting_pipelines.is_empty() {

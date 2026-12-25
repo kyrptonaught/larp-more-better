@@ -612,7 +612,27 @@ fn effective_heap(drs: &Drs, exe: &str) -> Result<(Option<u32>, Option<String>)>
     Ok((bytes, bytes.map(|_| "Base Profile".to_owned())))
 }
 
+/// Why nothing is read or written under Wine/Proton: the shader heap is a
+/// setting of NVIDIA's Windows D3D12 driver, and D3D12 is vkd3d-proton there.
+const WINE_NOTE: &str = "not used under Wine/Proton (a Windows driver setting; D3D12 is vkd3d-proton)";
+
+/// The heap as the startup guard, the advisor and the bug report take it:
+/// under Wine `None`, without opening the profile store (dxvk-nvapi answers
+/// "not set" there and refuses writes).
+fn heap_reading(wine: bool, read: impl FnOnce() -> Option<Option<u32>>) -> Option<Option<u32>> {
+    if wine { None } else { read() }
+}
+
+/// Refuses a profile change under Wine, before any write or elevation.
+fn wine_refusal(wine: bool) -> Option<String> {
+    wine.then(|| format!("NVIDIA shader heap (DRS 0x001ABC0F): {WINE_NOTE}; nothing to change"))
+}
+
 pub fn status(exes: &[String]) -> Result<()> {
+    if larp_gpu::on_wine() {
+        println!("NVIDIA shader heap (DRS 0x001ABC0F): {WINE_NOTE}");
+        return Ok(());
+    }
     let drs = Drs::open()?;
     for exe in exes {
         let (bytes, name) = effective_heap(&drs, exe)?;
@@ -633,8 +653,7 @@ fn heap_mb_in(drs: &Drs, exe: &str) -> Option<Option<u32>> {
 }
 
 pub fn query_heap_mb(exe: &str) -> Option<Option<u32>> {
-    let drs = Drs::open().ok()?;
-    heap_mb_in(&drs, exe)
+    heap_reading(larp_gpu::on_wine(), || heap_mb_in(&Drs::open().ok()?, exe))
 }
 
 pub fn running_heap_mb() -> Option<Option<u32>> {
@@ -667,8 +686,9 @@ pub fn startup_shader_heap() -> Option<Option<u32>> {
         .as_deref()
         .and_then(std::path::Path::parent)
         .is_some_and(|d| d.join("D3D12").join("D3D12Core.dll").is_file());
-    let (own, larp) = query_startup_heaps(&exe);
-    let (warn, line) = shader_heap_report(&exe, own, larp, agility_core);
+    let wine = larp_gpu::on_wine();
+    let (own, larp) = if wine { (None, None) } else { query_startup_heaps(&exe) };
+    let (warn, line) = shader_heap_report(&exe, own, larp, agility_core, wine);
     if warn {
         tracing::warn!("{line}");
     } else {
@@ -682,9 +702,11 @@ pub fn shader_heap_report(
     own: Option<Option<u32>>,
     larp: Option<Option<u32>>,
     agility_core: bool,
+    wine: bool,
 ) -> (bool, String) {
     let renamed = !exe.eq_ignore_ascii_case("larp.exe");
     let (mut warn, mut line) = match own {
+        None if wine => (false, format!("NVIDIA shader heap (DRS 0x001ABC0F) for {exe}: {WINE_NOTE}")),
         None => (false, format!("NVIDIA shader heap (DRS 0x001ABC0F) for {exe}: no NVIDIA profile store")),
         Some(Some(mb)) if mb >= 2048 => (false, format!("NVIDIA shader heap (DRS 0x001ABC0F) for {exe}: {mb} MiB")),
         Some(Some(mb)) => (true, format!("NVIDIA shader heap (DRS 0x001ABC0F) for {exe}: {mb} MiB, under 2048 MiB")),
@@ -823,6 +845,9 @@ fn install(mb: u32, exes: &[String], settings: &[(u32, u32)], heap_only: bool) -
 }
 
 pub fn remove(force: bool) -> Result<()> {
+    if let Some(refusal) = wine_refusal(larp_gpu::on_wine()) {
+        bail!(refusal);
+    }
     if let Some(refusal) = remove_refusal(|name| std::env::var_os(name), force) {
         bail!(refusal);
     }
@@ -1286,6 +1311,9 @@ pub fn install_cli(
     heap_only: bool,
     already_elevated: bool,
 ) -> Result<()> {
+    if let Some(refusal) = wine_refusal(larp_gpu::on_wine()) {
+        bail!(refusal);
+    }
     match install(mb, exes, settings, heap_only) {
         Ok(()) => Ok(()),
         Err(err) if is_admin_required_error(&err) => {
@@ -1601,19 +1629,61 @@ mod tests {
 
     #[test]
     fn larp_exe_at_2048_with_agility_is_quiet() {
-        let (warn, line) = shader_heap_report("larp.exe", Some(Some(2048)), Some(Some(2048)), true);
+        let (warn, line) = shader_heap_report("larp.exe", Some(Some(2048)), Some(Some(2048)), true, false);
         assert!(!warn, "{line}");
         assert!(line.contains("larp.exe: 2048 MiB"), "{line}");
     }
 
     #[test]
     fn missing_agility_or_default_heap_warns() {
-        let (warn, line) = shader_heap_report("larp.exe", Some(Some(2048)), Some(Some(2048)), false);
+        let (warn, line) = shader_heap_report("larp.exe", Some(Some(2048)), Some(Some(2048)), false, false);
         assert!(warn, "{line}");
         assert!(line.contains("D3D12Core.dll"), "{line}");
-        let (warn2, line2) = shader_heap_report("larp.exe", Some(None), Some(None), true);
+        let (warn2, line2) = shader_heap_report("larp.exe", Some(None), Some(None), true, false);
         assert!(warn2, "{line2}");
         assert!(line2.contains("512 MiB"), "{line2}");
+    }
+
+    #[test]
+    fn under_wine_the_driver_profile_is_neither_read_nor_required() {
+        let read = heap_reading(true, || panic!("the profile store is not opened under Wine"));
+        assert_eq!(read, None);
+        assert_eq!(missing_required_heap(read), None);
+        let (warn, line) = shader_heap_report("larp.exe", read, read, true, true);
+        assert!(!warn, "{line}");
+        assert!(line.contains("not used under Wine/Proton"), "{line}");
+        assert!(wine_refusal(true).is_some_and(|m| m.contains("vkd3d-proton")));
+    }
+
+    #[test]
+    fn on_windows_the_driver_profile_is_read_and_required_as_before() {
+        for read in [None, Some(None), Some(Some(512)), Some(Some(2048))] {
+            assert_eq!(heap_reading(false, || read), read);
+        }
+        assert_eq!(missing_required_heap(heap_reading(false, || Some(None))), Some(None));
+        assert_eq!(
+            shader_heap_report("larp.exe", None, None, true, false),
+            (false, "NVIDIA shader heap (DRS 0x001ABC0F) for larp.exe: no NVIDIA profile store".to_owned())
+        );
+        assert_eq!(wine_refusal(false), None);
+    }
+
+    /// The same through the entry points, in the process that is running.
+    #[test]
+    fn a_run_under_wine_takes_no_heap_from_the_driver_profile() {
+        if !larp_gpu::on_wine() {
+            return;
+        }
+        assert_eq!(startup_shader_heap(), None);
+        assert_eq!(query_heap_mb("larp.exe"), None);
+        assert_eq!(running_heap_mb(), None);
+        status(&["larp.exe".to_owned()]).expect("status has nothing to read");
+        let refused = install_cli(None, 2048, &["larp.exe".to_owned()], &[], true, true)
+            .expect_err("install is refused");
+        assert!(!is_admin_required_error(&refused), "{refused}");
+        assert!(refused.to_string().contains("Wine/Proton"), "{refused}");
+        let refused = remove(true).expect_err("remove is refused");
+        assert!(refused.to_string().contains("Wine/Proton"), "{refused}");
     }
 
     #[test]
@@ -1852,7 +1922,7 @@ mod tests {
 
     #[test]
     fn renamed_exe_report_names_mb_2048_in_fix_hint() {
-        let (warn, line) = shader_heap_report("larp-znver5.exe", Some(None), Some(Some(2048)), true);
+        let (warn, line) = shader_heap_report("larp-znver5.exe", Some(None), Some(Some(2048)), true, false);
         assert!(warn, "{line}");
         assert!(line.contains("larp-znver5.exe nv-profile --mb 2048"), "{line}");
     }

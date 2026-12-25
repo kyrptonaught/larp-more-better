@@ -65,6 +65,8 @@ pub(super) fn fixture(root: &Path, source: Option<&Path>, art: PathBuf) -> Resul
         legacy::canonical(&app.version) == legacy::V06 && app.writable() && app.game.is_some(),
         "Fixture verification failed"
     );
+    // The pages checked are the ones native Windows shows, also when run under Wine.
+    app.wine = false;
     Ok(app)
 }
 #[cfg(test)]

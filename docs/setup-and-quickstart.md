@@ -35,7 +35,9 @@ Larp\
 
 Open **`larp-launcher.exe`**, select the title directory and choose a hardware profile. **PS5 Pro** starts with the monitor's native resolution, uncapped FPS and Balanced DLSS Ray Reconstruction. For command-line setup, use `launcher.cmd` or `configure.cmd`.
 
-### Step 2 — Apply the NVIDIA Shader Heap Fix (NVIDIA GPUs only)
+### Step 2 — Apply the NVIDIA Shader Heap Fix (NVIDIA GPUs on Windows only)
+On Linux (Wine/Proton), skip this step: the shader heap is a setting of NVIDIA's Windows D3D12 driver, which vkd3d-proton does not read, so LARP neither asks for it nor changes it there.
+
 By default, NVIDIA's D3D12 driver limits the shader heap to **512 MiB**, which causes **`exit -2005270523` (`0x887A0005` Device Removed)** right after the loading screen.
 
 Open **Windows PowerShell as Administrator** and run **one** line (replace the path with your actual `Larp\bin\larp.exe` path):

@@ -130,7 +130,7 @@ pub mod monitor;
 pub mod tonemap;
 pub(crate) mod hudless;
 mod host;
-pub use host::probe_primary_gpu;
+pub use host::{on_wine, probe_primary_gpu};
 pub mod nvapi;
 mod indirect;
 pub mod list;

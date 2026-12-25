@@ -4,6 +4,28 @@ use serde::{Deserialize, Serialize};
 
 pub const VALID_LEAVES: [&str; 3] = ["larp.exe", "larp-znver5.exe", "larp-alderlake.exe"];
 
+/// Shown for the setting under Wine/Proton: it belongs to NVIDIA's Windows
+/// D3D12 driver, and D3D12 is vkd3d-proton there.
+pub const WINE_NOTE: &str = "Not used under Wine/Proton";
+
+/// Whether the launcher runs under Wine (ntdll exports `wine_get_version`).
+#[cfg(windows)]
+pub fn on_wine() -> bool {
+    use windows::{
+        Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress},
+        core::{s, w},
+    };
+    // SAFETY: plain lookups in ntdll, always loaded.
+    unsafe {
+        GetModuleHandleW(w!("ntdll.dll"))
+            .is_ok_and(|ntdll| GetProcAddress(ntdll, s!("wine_get_version")).is_some())
+    }
+}
+#[cfg(not(windows))]
+pub fn on_wine() -> bool {
+    false
+}
+
 #[derive(PartialEq, Eq, Copy, Clone, Debug, Serialize, Deserialize)]
 pub enum State {
     Unknown,
