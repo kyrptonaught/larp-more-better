@@ -11,9 +11,13 @@
 //! With the exports and no such folder the loader makes no device, so the
 //! two files (the package `Microsoft.Direct3D.D3D12` on nuget.org, its
 //! `build/native/bin/x64`; both redistributable) go into `D3D12\` beside
-//! `larp.exe`. vkd3d-proton reads neither export.
+//! `larp.exe`. vkd3d-proton reads neither export; under Wine/Proton,
+//! `choose()` still defaults to the system runtime unless `LARP_AGILITY`
+//! explicitly opts in (`1`/`on`/`true`/`agility`).
 
 use std::sync::atomic::{AtomicU32, Ordering};
+
+const DEFAULT_SDK_VERSION: u32 = 620;
 
 /// The version of the runtime in `D3D12\` (`D3D12_SDK_VERSION` of package
 /// 1.620.2), or what [`choose`] puts in its place before Direct3D 12 is
@@ -21,7 +25,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 /// written.)
 #[unsafe(no_mangle)]
 #[used]
-pub static D3D12SDKVersion: AtomicU32 = AtomicU32::new(620);
+pub static D3D12SDKVersion: AtomicU32 = AtomicU32::new(DEFAULT_SDK_VERSION);
 
 /// Windows reads [`D3D12SDKVersion`] when `d3d12.dll` is loaded; `build.rs`
 /// has that load wait for its first use, so this, first thing in `main`,
@@ -31,24 +35,98 @@ pub static D3D12SDKVersion: AtomicU32 = AtomicU32::new(620);
 ///   by the version it exports), so a device removal that goes with the
 ///   Agility SDK's runtime can be told from one that does not. Buffer views
 ///   are then made by element (that runtime has no `ID3D12Device15`).
+/// - under Wine / Proton, unless `LARP_AGILITY` explicitly opts in (`1`,
+///   `on`, `true`, `agility`): the system runtime (`os_runtime`), avoiding
+///   Agility SDK mismatches when `D3D12\D3D12Core.dll` is present.
 /// - no `D3D12\D3D12Core.dll` beside the program: Windows' own, in place
 ///   of a loader that makes no device.
 /// - a `D3D12Core.dll` there of another version than 620: that version
 ///   (asking for 620 of a 1.618 or 1.614 file makes Windows refuse
 ///   Direct3D 12 altogether, 0x887E0003).
 pub fn choose() {
-    let off = std::env::var("LARP_AGILITY").is_ok_and(|v| matches!(v.trim(), "0" | "off" | "system"));
-    let core = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join("D3D12").join("D3D12Core.dll")));
-    let bytes = core.as_ref().and_then(|c| std::fs::read(c).ok());
-    let (version, why) = match (off, bytes.as_deref().map(agility_version)) {
-        (true, _) => (os_runtime(), "LARP_AGILITY=0"),
-        (false, None) => (os_runtime(), "no D3D12\\D3D12Core.dll beside larp.exe"),
-        (false, Some(None)) => (os_runtime(), "D3D12\\D3D12Core.dll is no Agility SDK runtime"),
-        (false, Some(Some(620))) => return,
-        (false, Some(Some(v))) => (v, "the version of D3D12\\D3D12Core.dll"),
+    let raw = std::env::var("LARP_AGILITY").ok();
+    let Some((version, why)) = pick_sdk_version(on_wine(), raw.as_deref(), bundled_core, os_runtime) else {
+        return;
     };
     D3D12SDKVersion.store(version, Ordering::Relaxed);
     eprintln!("D3D12 runtime: asking Windows for SDK version {version} ({why})");
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BundledCore {
+    Missing,
+    NotAgility,
+    Agility(u32),
+}
+
+fn is_forced_on(value: &str) -> bool {
+    let v = value.trim();
+    v == "1"
+        || v.eq_ignore_ascii_case("on")
+        || v.eq_ignore_ascii_case("true")
+        || v.eq_ignore_ascii_case("agility")
+}
+
+fn is_forced_off(value: &str) -> bool {
+    let v = value.trim();
+    v == "0" || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("system")
+}
+
+/// Decides whether to override the default Agility SDK version (`620`) before
+/// `d3d12.dll` is loaded.
+///
+/// Returns `None` when the default `620` should be kept unchanged, or
+/// `Some((version, reason))` when [`D3D12SDKVersion`] should be updated.
+fn pick_sdk_version(
+    wine: bool,
+    env_raw: Option<&str>,
+    core_version: impl FnOnce() -> BundledCore,
+    os_ver: impl FnOnce() -> u32,
+) -> Option<(u32, &'static str)> {
+    if env_raw.is_some_and(is_forced_off) {
+        return Some((os_ver(), "LARP_AGILITY=0"));
+    }
+    let forced_on = env_raw.is_some_and(is_forced_on);
+    if wine && !forced_on {
+        return Some((os_ver(), "Wine / Proton"));
+    }
+    match core_version() {
+        BundledCore::Missing => Some((os_ver(), "no D3D12\\D3D12Core.dll beside larp.exe")),
+        BundledCore::NotAgility => Some((os_ver(), "D3D12\\D3D12Core.dll is no Agility SDK runtime")),
+        BundledCore::Agility(DEFAULT_SDK_VERSION) => None,
+        BundledCore::Agility(v) => Some((v, "the version of D3D12\\D3D12Core.dll")),
+    }
+}
+
+fn bundled_core() -> BundledCore {
+    let core = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join("D3D12").join("D3D12Core.dll")));
+    let Some(bytes) = core.and_then(|c| std::fs::read(c).ok()) else {
+        return BundledCore::Missing;
+    };
+    agility_version(&bytes).map_or(BundledCore::NotAgility, BundledCore::Agility)
+}
+
+/// Returns `true` when running inside Wine / Proton (detected once via
+/// `ntdll.dll!wine_get_version`).
+#[cfg(windows)]
+fn on_wine() -> bool {
+    use std::sync::OnceLock;
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+    static WINE: OnceLock<bool> = OnceLock::new();
+    *WINE.get_or_init(|| {
+        // SAFETY: plain lookups in ntdll, always loaded.
+        unsafe {
+            let ntdll = GetModuleHandleA(c"ntdll.dll".as_ptr().cast());
+            !ntdll.is_null() && GetProcAddress(ntdll, c"wine_get_version".as_ptr().cast()).is_some()
+        }
+    })
+}
+
+#[cfg(not(windows))]
+fn on_wine() -> bool {
+    false
 }
 
 /// The Agility SDK version of a `D3D12Core.dll` (its file version is
@@ -149,5 +227,98 @@ mod tests {
     fn a_file_that_is_no_pe_exports_no_version() {
         assert_eq!(exported_sdk_version(&[0u8; 256]), None);
         assert_eq!(exported_sdk_version(b"MZ"), None);
+    }
+
+    fn no_core_probe() -> BundledCore {
+        panic!("should not probe D3D12\\D3D12Core.dll")
+    }
+
+    fn no_os_probe() -> u32 {
+        panic!("should not probe System32\\D3D12Core.dll")
+    }
+
+    #[test]
+    fn wine_defaults_to_os_runtime_even_when_agility_dll_is_present() {
+        assert_eq!(
+            pick_sdk_version(true, None, || BundledCore::Agility(620), || 4),
+            Some((4, "Wine / Proton"))
+        );
+        assert_eq!(
+            pick_sdk_version(true, None, || BundledCore::Agility(614), || 4),
+            Some((4, "Wine / Proton"))
+        );
+        for env_raw in [None, Some(""), Some("   "), Some("auto")] {
+            assert_eq!(
+                pick_sdk_version(true, env_raw, no_core_probe, || 4),
+                Some((4, "Wine / Proton")),
+                "{env_raw:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn wine_honors_explicit_agility_opt_in() {
+        for opt_in in ["1", "on", "true", "agility", " 1 ", " ON ", "True", "AGILITY"] {
+            assert_eq!(
+                pick_sdk_version(true, Some(opt_in), || BundledCore::Agility(620), no_os_probe),
+                None,
+                "{opt_in:?}"
+            );
+            assert_eq!(
+                pick_sdk_version(true, Some(opt_in), || BundledCore::Agility(614), no_os_probe),
+                Some((614, "the version of D3D12\\D3D12Core.dll")),
+                "{opt_in:?}"
+            );
+        }
+        assert_eq!(
+            pick_sdk_version(true, Some("1"), || BundledCore::Missing, || 4),
+            Some((4, "no D3D12\\D3D12Core.dll beside larp.exe"))
+        );
+        assert_eq!(
+            pick_sdk_version(true, Some("1"), || BundledCore::NotAgility, || 4),
+            Some((4, "D3D12\\D3D12Core.dll is no Agility SDK runtime"))
+        );
+    }
+
+    #[test]
+    fn wine_explicit_opt_out_picks_os_runtime() {
+        for opt_out in ["0", "off", "system", " 0 ", " OFF ", "System"] {
+            assert_eq!(
+                pick_sdk_version(true, Some(opt_out), no_core_probe, || 4),
+                Some((4, "LARP_AGILITY=0")),
+                "{opt_out:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn native_windows_defaults_to_bundled_agility_sdk() {
+        assert_eq!(
+            pick_sdk_version(false, None, || BundledCore::Agility(620), no_os_probe),
+            None
+        );
+        assert_eq!(
+            pick_sdk_version(false, None, || BundledCore::Agility(614), no_os_probe),
+            Some((614, "the version of D3D12\\D3D12Core.dll"))
+        );
+        assert_eq!(
+            pick_sdk_version(false, None, || BundledCore::Missing, || 610),
+            Some((610, "no D3D12\\D3D12Core.dll beside larp.exe"))
+        );
+        assert_eq!(
+            pick_sdk_version(false, None, || BundledCore::NotAgility, || 610),
+            Some((610, "D3D12\\D3D12Core.dll is no Agility SDK runtime"))
+        );
+    }
+
+    #[test]
+    fn native_windows_explicit_opt_out_picks_os_runtime() {
+        for opt_out in ["0", "off", "system", " 0 ", " OFF ", "System"] {
+            assert_eq!(
+                pick_sdk_version(false, Some(opt_out), no_core_probe, || 610),
+                Some((610, "LARP_AGILITY=0")),
+                "{opt_out:?}"
+            );
+        }
     }
 }
