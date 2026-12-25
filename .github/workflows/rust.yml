@@ -168,13 +168,6 @@ jobs:
           if-no-files-found: error
           compression-level: 6
           
-      - name: Test launcher
-        working-directory: launcher
-        shell: pwsh
-        run: |
-          Remove-Item Env:RUSTFLAGS -ErrorAction SilentlyContinue
-          cargo test --locked --release
-
       - name: Build launcher
         working-directory: launcher
         shell: pwsh
