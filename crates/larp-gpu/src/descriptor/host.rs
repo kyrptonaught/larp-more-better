@@ -3463,6 +3463,7 @@ impl HostHeap {
                 let event = make_event_found(
                     self.cpu(index),
                     found.take(),
+                    true,
                     &mut paging,
                     batch.as_deref_mut().and_then(|b| b.cache.as_mut()),
                 );
@@ -5572,7 +5573,7 @@ fn make_into(
         }
         View::Placed(unordered, resource, desc) => {
             if crate::texevents::takes(view) {
-                let (kept, _) = make_event_found(at, crate::texevents::lookup(view), paging, None)?;
+                let (kept, _) = make_event_found(at, crate::texevents::lookup(view), false, paging, None)?;
                 sink.keep_owned(kept);
                 return Some(0);
             }
@@ -5610,9 +5611,12 @@ fn make_into(
     }
 }
 
+/// The host view of what the registry had for a record, written at `at`.
+/// `judged`: a title slot's making, of what `crate::texevents::hold` judged.
 fn make_event_found(
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
     found: Result<(std::sync::Arc<crate::texevents::Hosted>, [u32; 10]), crate::texevents::Miss>,
+    judged: bool,
     paging: &mut PagingAttempt,
     cache: Option<&mut SrvCache>,
 ) -> Option<(Kept, std::sync::Arc<crate::texevents::Hosted>)> {
@@ -5638,15 +5642,12 @@ fn make_event_found(
         return None;
     };
     let validate = || {
-        let mut desc = srv_desc(&words);
-        // SAFETY: the hosted texture stays live through descriptor construction.
-        let shape = unsafe { texture.GetDesc() };
-        if !fits(&shape, Some(&mut desc.Format), false, &[]) || !in_texture_desc(&shape, &view_words(&desc), 4, false) {
-            #[cfg(feature = "diagnostics")]
+        let desc = event_srv_desc(texture, &words);
+        #[cfg(feature = "diagnostics")]
+        if desc.is_none() {
             crate::nullviews::made(crate::nullviews::REFUSED);
-            return None;
         }
-        Some(desc)
+        desc
     };
     let settle = |paging: &mut PagingAttempt| {
         if !paging.settle(texture, None) {
@@ -5684,9 +5685,77 @@ fn make_event_found(
     if !written {
         return None;
     }
+    crate::texevents::view_shown(&hosted, &words, judged);
     crate::shows::wrote(at, Some(texture), "as a view of a placed texture");
     Some((Some(texture.clone()), hosted))
 }
+
+/// The host's description of the view `words` of a registry texture;
+/// `None`: the host makes no such view of it.
+fn event_srv_desc(texture: &ID3D12Resource, words: &[u32; 10]) -> Option<D3D12_SHADER_RESOURCE_VIEW_DESC> {
+    let mut desc = srv_desc(words);
+    // SAFETY: a plain query on a live resource.
+    let shape = unsafe { texture.GetDesc() };
+    let fits = fits(&shape, Some(&mut desc.Format), false, &[]) && in_texture_desc(&shape, &view_words(&desc), 4, false);
+    fits.then_some(desc)
+}
+
+/// The host view a slot's record of `hosted` with the view `words` is made
+/// of ([`make_event_found`]), made now in a slot of a heap no list reads,
+/// if it was not made yet (`crate::texevents::view_age`): the host keeps a
+/// texture's views by description, so the slot's write later finds this
+/// one. Noted with the number of the last submission started; words that
+/// slot's write makes no view of (the same checks) are noted so
+/// (`crate::texevents::ViewNote::NoView`), and checked again at every
+/// call: a view made of them after all is noted as made then. Left without
+/// a note only if the view could not be made here: a title slot then waits
+/// and this is tried again (`crate::texevents::hold`). `by`: who asks, if
+/// the texture is made now.
+pub(crate) fn preview(hosted: &crate::texevents::Hosted, words: &[u32; 10], by: crate::texevents::Maker) {
+    struct Scratch(ID3D12DescriptorHeap);
+    // SAFETY: D3D12 heaps are free-threaded; the slot is written under the lock.
+    unsafe impl Send for Scratch {}
+    static SCRATCH: std::sync::Mutex<Option<Scratch>> = std::sync::Mutex::new(None);
+    use crate::texevents::ViewNote;
+    if matches!(hosted.view_note(words), Some(ViewNote::Made(_))) {
+        return;
+    }
+    let Some(host) = host() else { return };
+    let Some(texture) = hosted.texture(by) else {
+        hosted.view_noted(words, ViewNote::NoView);
+        return;
+    };
+    let Some(desc) = event_srv_desc(texture, words) else {
+        hosted.view_noted(words, ViewNote::NoView);
+        return;
+    };
+    let mut scratch = SCRATCH.lock().unwrap_or_else(|e| e.into_inner());
+    if matches!(hosted.view_note(words), Some(ViewNote::Made(_))) {
+        return;
+    }
+    if scratch.is_none() {
+        // SAFETY: a plain heap of one view, not shader visible.
+        let heap: windows::core::Result<ID3D12DescriptorHeap> = unsafe {
+            host.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                NumDescriptors: 1,
+                ..Default::default()
+            })
+        };
+        let Ok(heap) = heap else { return };
+        *scratch = Some(Scratch(heap));
+    }
+    let Some(Scratch(heap)) = scratch.as_ref() else { return };
+    // SAFETY: a live texture and the scratch heap's one slot, under its lock.
+    unsafe {
+        host.device.CreateShaderResourceView(texture, Some(&desc), heap.GetCPUDescriptorHandleForHeapStart());
+    }
+    hosted.view_noted(words, ViewNote::Made(crate::host::started()));
+    PREVIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Views made ahead by [`preview`].
+pub(crate) static PREVIEWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 const BATCH_SRVS: u32 = 256;
 
@@ -8802,6 +8871,62 @@ mod paging_retry_tests {
             }
             crate::texevents::handle_released(address);
         });
+    }
+
+    #[test]
+    #[inline(never)]
+    fn a_title_slot_shows_a_texture_once_its_view_is_older_than_every_running_submission() {
+        if !in_child(
+            "descriptor::host::paging_retry_tests::a_title_slot_shows_a_texture_once_its_view_is_older_than_every_running_submission",
+        ) {
+            return;
+        }
+        let heap = title_heap();
+        let host_heap = heap.host().unwrap();
+        let resource: [u32; 14] = [3, 0, 0, 0, 64, 0, 64, 1 | 1 << 16, 28, 1, 0, 0, 0, 0];
+        let key = crate::resource::placed_desc_key(&resource);
+        let shape = crate::texevents::handle_shape(&key, 0).unwrap();
+        let addresses = [0xFF_FFE0, 0xFF_FFE1].map(|n| crate::mips::HANDLE | 1 << 24 | n);
+        // A texture copied ahead of submission 1, its record written at slot `i`.
+        let write = |i: u32| {
+            let address = addresses[i as usize];
+            let shown = crate::texevents::Hosted::for_handle(&shape).unwrap();
+            let texture = shown.texture(crate::texevents::Maker::Slot).unwrap().clone();
+            shown.set_sent(1);
+            crate::texevents::handle_shows(address, key, 0, shape.clone(), shown);
+            let words: [u32; 16] = [28, 4, 0x1688, 0, 0, 1, 0, 0, 0, 0, address as u32, (address >> 32) as u32, 0, 0, 0, 0];
+            let handle = heap.handle(i).unwrap();
+            super::super::write_mip_view(handle, View::placed(false, resource, words));
+            (handle, texture)
+        };
+        let previews = || PREVIEWS.load(Ordering::Relaxed);
+        // Submission 5 runs; no view of either texture was made before it.
+        crate::host::submissions_for_test(5, 4);
+
+        // Not held, the slot shows a view that submission 5 is older than.
+        crate::texevents::hold_young_views(false);
+        let (handle, texture) = write(0);
+        host_heap.remake(0, handle, By::Drain);
+        assert_eq!(host_heap.kept_by(0), Some(texture));
+        assert_eq!((previews(), crate::texevents::young_views_shown()), (0, 1));
+
+        // Held, the view is made ahead and the slot waits for submission 5.
+        crate::texevents::hold_young_views(true);
+        let (handle, texture) = write(1);
+        for _ in 0..2 {
+            host_heap.remake(1, handle, By::Drain);
+            assert_eq!(host_heap.kept_by(1), None);
+            assert_eq!(previews(), 1);
+            assert!(crate::texevents::due().is_empty());
+        }
+        crate::host::submissions_for_test(6, 5);
+        assert_eq!(crate::texevents::due(), [handle]);
+        host_heap.remake(1, handle, By::Drain);
+        assert_eq!(host_heap.kept_by(1), Some(texture));
+        assert_eq!((previews(), crate::texevents::young_views_shown()), (1, 1));
+        for address in addresses {
+            crate::texevents::handle_released(address);
+        }
     }
 
     #[test]

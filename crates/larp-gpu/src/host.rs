@@ -1210,6 +1210,14 @@ pub(crate) fn started() -> u64 {
     STARTED.load(Ordering::Acquire)
 }
 
+/// For a test in a process of its own: `started` submissions, `finished` of
+/// them finished.
+#[cfg(test)]
+pub(crate) fn submissions_for_test(started: u64, finished: u64) {
+    STARTED.store(started, Ordering::Release);
+    FINISHED.store(finished, Ordering::Release);
+}
+
 /// `LARP_D3D12_DEBUG`: whether the D3D12 debug layer is asked for. Read once
 /// per run, so device creation and the pipeline watchdog see one answer.
 pub(crate) fn d3d12_debug_on() -> bool {
@@ -20840,6 +20848,124 @@ pub(crate) fn on_wine() -> bool {
     })
 }
 
+/// vkd3d-proton's `ID3D12DXVKInteropDevice`, which its device also is.
+const INTEROP_DEVICE: windows::core::GUID = windows::core::GUID::from_u128(0x39da_4e09_bd1c_4198_9fae_86bb_e3be_41fd);
+
+/// The methods of [`INTEROP_DEVICE`], up to the one that lists the Vulkan
+/// extensions the device was made with.
+#[repr(C)]
+struct InteropMethods {
+    unknown: windows::core::IUnknown_Vtbl,
+    dxgi_adapter: usize,
+    instance_extensions: usize,
+    device_extensions: unsafe extern "system" fn(
+        *mut std::ffi::c_void,
+        *mut u32,
+        *mut *const std::ffi::c_char,
+    ) -> windows::core::HRESULT,
+}
+
+/// Whether the host writes a texture's whole view into its descriptor slot
+/// and keeps no view apart: vkd3d-proton over `VK_EXT_descriptor_heap`,
+/// its default from 3.2 on where the driver has it
+/// (`VKD3D_CONFIG=no_descriptor_heap` turns it off). `false` for a device
+/// that lists no Vulkan extensions, as on native Windows.
+pub(crate) fn slots_hold_views(device: &impl Interface) -> bool {
+    let mut interop = std::ptr::null_mut();
+    // SAFETY: a plain query of a live device.
+    if unsafe { device.query(&INTEROP_DEVICE, &mut interop) }.is_err() || interop.is_null() {
+        return false;
+    }
+    // SAFETY: the query's own reference, given back at the end.
+    let _held = unsafe { windows::core::IUnknown::from_raw(interop) };
+    // SAFETY: an object of that interface starts with its methods.
+    let list = unsafe { (**interop.cast::<*const InteropMethods>()).device_extensions };
+    let mut count = 0;
+    // SAFETY: with no place for names it writes their count.
+    if unsafe { list(interop, &mut count, std::ptr::null_mut()) }.is_err() {
+        return false;
+    }
+    let mut names = vec![std::ptr::null(); count as usize];
+    // SAFETY: a place for each name; the strings are the device's own.
+    if unsafe { list(interop, &mut count, names.as_mut_ptr()) }.is_err() {
+        return false;
+    }
+    // SAFETY: each name written is a C string of the live device.
+    names.iter().any(|&name| !name.is_null() && unsafe { std::ffi::CStr::from_ptr(name) } == c"VK_EXT_descriptor_heap")
+}
+
+#[cfg(test)]
+mod slots_hold_views_tests {
+    use std::ffi::{CStr, c_char, c_void};
+
+    use windows::Win32::Foundation::{E_INVALIDARG, E_NOINTERFACE, S_OK};
+    use windows::core::{GUID, HRESULT, IUnknown, IUnknown_Vtbl, Interface};
+
+    use super::{INTEROP_DEVICE, InteropMethods, slots_hold_views};
+
+    /// A device made with these Vulkan extensions, asked as vkd3d-proton
+    /// is. It lives as long as the test, so its references are not counted.
+    #[repr(C)]
+    struct MadeWith {
+        methods: *const InteropMethods,
+        id: GUID,
+        names: &'static [&'static CStr],
+    }
+
+    unsafe extern "system" fn query(this: *mut c_void, iid: *const GUID, out: *mut *mut c_void) -> HRESULT {
+        // SAFETY: a live `MadeWith`, and the caller's pointers.
+        unsafe {
+            if *iid != (*this.cast::<MadeWith>()).id {
+                return E_NOINTERFACE;
+            }
+            *out = this;
+        }
+        S_OK
+    }
+
+    unsafe extern "system" fn count_no_reference(_: *mut c_void) -> u32 {
+        1
+    }
+
+    unsafe extern "system" fn extensions(this: *mut c_void, count: *mut u32, names: *mut *const c_char) -> HRESULT {
+        // SAFETY: a live `MadeWith`, the caller's count, and its place for
+        // that many names.
+        unsafe {
+            let made_with = (*this.cast::<MadeWith>()).names;
+            if !names.is_null() {
+                if (*count as usize) < made_with.len() {
+                    return E_INVALIDARG;
+                }
+                for (i, name) in made_with.iter().enumerate() {
+                    names.add(i).write(name.as_ptr());
+                }
+            }
+            *count = made_with.len() as u32;
+        }
+        S_OK
+    }
+
+    #[test]
+    fn a_slot_holds_its_whole_view_only_over_descriptor_heaps() {
+        let methods = InteropMethods {
+            unknown: IUnknown_Vtbl { QueryInterface: query, AddRef: count_no_reference, Release: count_no_reference },
+            dxgi_adapter: 0,
+            instance_extensions: 0,
+            device_extensions: extensions,
+        };
+        let held = |id, names| {
+            let mut device = MadeWith { methods: &methods, id, names };
+            // SAFETY: laid out as a COM object, and outlives this use.
+            slots_hold_views(&unsafe { IUnknown::from_raw((&raw mut device).cast()) })
+        };
+        assert!(held(INTEROP_DEVICE, &[c"VK_EXT_descriptor_buffer", c"VK_EXT_descriptor_heap"]));
+        assert!(!held(INTEROP_DEVICE, &[c"VK_EXT_descriptor_buffer", c"VK_EXT_mutable_descriptor_type"]));
+        assert!(!held(INTEROP_DEVICE, &[]));
+        // Native Windows: no such interface.
+        assert!(!held(GUID::zeroed(), &[c"VK_EXT_descriptor_heap"]));
+    }
+}
+
 /// Copies host memory into title memory after a submission (what shaders
 /// wrote), leaving pages that are not mapped alone.
 pub(crate) fn write_mapped(dst: *mut u8, src: *const u8, len: usize) {
@@ -22144,6 +22270,7 @@ impl Meter {
             crate::pager::line(frames);
             crate::mips::line(frames);
             crate::slotfree::line(frames);
+            crate::texevents::view_age_line();
             #[cfg(feature = "diagnostics")]
             crate::shows::line();
             #[cfg(feature = "diagnostics")]

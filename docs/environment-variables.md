@@ -164,3 +164,4 @@ The bundled launchers clear unknown inherited `LARP_*` variables and keep allowl
 | `LARP_FRAME_PACING` | `cap`, `smooth`, `static` | `cap` | `smooth` adapts the interval to recent frame times. `static` targets a fixed interval. `cap` uses the existing frame cap. |
 | `LARP_XESS_FG` | `off`, `2`, `3`, `4` | `off` | Requests Intel XeSS Frame Generation when the required libraries and hardware are available. |
 | `LARP_VIGNETTE` / `LARP_DOF` | `0`, `1` | on | `0` disables the corresponding vignette or depth-of-field effect. |
+| `LARP_VIEW_AGE` | `0`, `1` | `1` under Wine, unless vkd3d-proton uses `VK_EXT_descriptor_heap` (its default from 3.2); off on Windows | A streamed texture's view is made ahead, and its descriptor slot waits until every submission started before that has finished, so no command list on the GPU reads a view younger than itself (NVIDIA on Linux: Xid 109 / Xid 31 hangs). `0` only counts such writes in the `view age` log line. |
