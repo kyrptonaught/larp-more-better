@@ -1040,10 +1040,135 @@ fn is_view(start: usize, end: usize) -> bool {
     }
 }
 
+/// What a piece of a run to guard is, as the system tells it. In order: of
+/// two that share a block, the later one here names the block.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+enum Piece {
+    /// Nothing committed there: noted absent.
+    Hole,
+    /// A mapped view: ours to guard.
+    View,
+    /// Committed and no view: other memory's (a thread's stack, a heap).
+    Other,
+}
+
+/// What a region with this state and type is to the guards.
+fn piece_of(state: u32, kind: u32) -> Piece {
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_MAPPED};
+    if state != MEM_COMMIT {
+        Piece::Hole
+    } else if kind == MEM_MAPPED {
+        Piece::View
+    } else {
+        Piece::Other
+    }
+}
+
+/// Blocks `[from, to)` in runs of one kind, in order, from the system's
+/// `regions` there (first byte, end, kind). A block two regions share is
+/// the kind that is later in [`Piece`], so a block with any page of other
+/// memory in it is not touched. Blocks no region names are holes.
+fn block_runs(from: usize, to: usize, regions: &[(usize, usize, Piece)]) -> Vec<(usize, usize, Piece)> {
+    let mut kinds = vec![Piece::Hole; to.saturating_sub(from)];
+    for &(start, end, kind) in regions {
+        let (a, b) = ((start / BLOCK).max(from), end.div_ceil(BLOCK).min(to));
+        for block in a..b {
+            kinds[block - from] = kinds[block - from].max(kind);
+        }
+    }
+    let mut out: Vec<(usize, usize, Piece)> = Vec::new();
+    for (i, &kind) in kinds.iter().enumerate() {
+        match out.last_mut() {
+            Some(last) if last.2 == kind => last.1 = from + i + 1,
+            _ => out.push((from + i, from + i + 1, kind)),
+        }
+    }
+    out
+}
+
+/// Blocks `[from, to)` in runs of one kind ([`block_runs`]): one question
+/// to the system for each of its regions there. Where it gives no answer
+/// the rest counts as other memory: left alone.
+fn pieces(from: usize, to: usize) -> Vec<(usize, usize, Piece)> {
+    use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
+    let mut regions: Vec<(usize, usize, Piece)> = Vec::new();
+    let (mut at, end) = (from * BLOCK, to * BLOCK);
+    while at < end {
+        // SAFETY: plain data filled in by the query.
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: a valid out pointer of the right size.
+        let n = crate::vmcalls::timed(
+            || unsafe { VirtualQuery(at as *const _, &mut info, size_of_val(&info)) },
+            |_| crate::vmcalls::Vm::Query,
+        );
+        let next = (info.BaseAddress as usize).saturating_add(info.RegionSize).min(end);
+        if n == 0 || next <= at {
+            regions.push((at, end, Piece::Other));
+            break;
+        }
+        regions.push((at, next, piece_of(info.State, info.Type)));
+        at = next;
+    }
+    block_runs(from, to, &regions)
+}
+
+/// [`protect_run`] for the views of `[from, to)` alone: holes are noted
+/// absent, and committed memory that is no view is left as it is.
+///
+/// [`guard`] asks whether a range is a view once, about its first pages
+/// that are there, and not at all of a range whose first block the guards
+/// hold. `VirtualProtect` succeeds on a thread's stack or a heap as well. A
+/// block left out here is in no set of the guards', so each asking reports
+/// it written and asks about it again.
+///
+/// A run the runtime's views show is not asked about: the answer is known,
+/// and the question costs a call to the Wine server for a view of a
+/// reserved section. [`unguarded`] forgets a view first and then waits for
+/// `GUARDS`, held here, so the view cannot go before this returns.
+fn protect_views(g: &mut Guards, from: usize, to: usize) {
+    if crate::titleviews::shown(from * BLOCK, (to - from) * BLOCK) {
+        protect_run(g, from, to);
+        return;
+    }
+    for (a, b, kind) in pieces(from, to) {
+        match kind {
+            Piece::View => protect_run(g, a, b),
+            Piece::Hole => g.absent.insert_range(a, b),
+            Piece::Other => {
+                static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                if SAID.fetch_add(1, Ordering::Relaxed) < 4 {
+                    tracing::warn!(
+                        "write watch: {:#x}..{:#x} is committed and no view, left unguarded (said 4 times)",
+                        a * BLOCK,
+                        b * BLOCK,
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Makes blocks `[from, to)` read-only ([`protect_run`]). Under Wine the
+/// system is asked first what is there ([`protect_views`]): an address the
+/// title gave back can be another allocation's by the time its range is
+/// guarded again, and a read-only stack ends the process at the thread's
+/// next push.
+fn protect(g: &mut Guards, from: usize, to: usize) {
+    protect_on(g, from, to, crate::host::on_wine());
+}
+
+fn protect_on(g: &mut Guards, from: usize, to: usize, wine: bool) {
+    if wine {
+        protect_views(g, from, to);
+    } else {
+        protect_run(g, from, to);
+    }
+}
+
 /// Makes blocks `[from, to)` read-only and notes them guarded and clean;
 /// block by block if they span views, leaving out any that fail, and
 /// noting those not committed (unmapped) absent.
-fn protect(g: &mut Guards, from: usize, to: usize) {
+fn protect_run(g: &mut Guards, from: usize, to: usize) {
     let _zone = larp_tracy::zone!("guards: protect blocks");
     use windows_sys::Win32::System::Memory::{PAGE_READONLY, VirtualProtect};
     let set = |from: usize, to: usize| {
@@ -2393,6 +2518,130 @@ mod tests {
             views: PageBits::new(),
             guarded_at: BTreeMap::new(),
             hot: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn only_committed_memory_that_is_no_view_is_other_memory() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_FREE, MEM_MAPPED, MEM_PRIVATE, MEM_RESERVE};
+        assert_eq!(piece_of(MEM_COMMIT, MEM_MAPPED), Piece::View);
+        // A thread's stack, a heap.
+        assert_eq!(piece_of(MEM_COMMIT, MEM_PRIVATE), Piece::Other);
+        assert_eq!(piece_of(MEM_RESERVE, MEM_MAPPED), Piece::Hole);
+        assert_eq!(piece_of(MEM_RESERVE, MEM_PRIVATE), Piece::Hole);
+        assert_eq!(piece_of(MEM_FREE, 0), Piece::Hole);
+    }
+
+    #[test]
+    fn a_block_with_a_page_of_other_memory_in_it_is_other_memory() {
+        let b = BLOCK;
+        // A view, then another allocation, then a view.
+        let regions = [(10 * b, 12 * b, Piece::View), (12 * b, 14 * b, Piece::Other), (14 * b, 16 * b, Piece::View)];
+        assert_eq!(block_runs(10, 16, &regions), [(10, 12, Piece::View), (12, 14, Piece::Other), (14, 16, Piece::View)]);
+        // Regions that meet inside a block: the block is the later kind.
+        let regions = [(10 * b, 11 * b + 4096, Piece::View), (11 * b + 4096, 13 * b, Piece::Other)];
+        assert_eq!(block_runs(10, 13, &regions), [(10, 11, Piece::View), (11, 13, Piece::Other)]);
+        // A view with a hole in a block stays a view for `protect_run` to
+        // try, and what no region names is a hole.
+        let regions = [(10 * b, 10 * b + 4096, Piece::Hole), (10 * b + 4096, 11 * b, Piece::View)];
+        assert_eq!(block_runs(10, 12, &regions), [(10, 11, Piece::View), (11, 12, Piece::Hole)]);
+        // Regions that reach outside the run are cut to it.
+        assert_eq!(block_runs(10, 12, &[(0, 100 * b, Piece::View)]), [(10, 12, Piece::View)]);
+        assert_eq!(block_runs(10, 10, &[]), []);
+    }
+
+    /// Against real memory: a view with another allocation right behind it
+    /// and a hole (reserved, not committed) behind that, guarded as one run.
+    /// Under Wine only the view is made read-only; elsewhere every block
+    /// `VirtualProtect` takes is, as before.
+    #[test]
+    fn a_run_from_a_view_into_other_memory_guards_the_view_alone_under_wine() {
+        use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::System::Memory::{
+            CreateFileMappingW, FILE_MAP_ALL_ACCESS, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, MEMORY_BASIC_INFORMATION,
+            MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFileEx, PAGE_READONLY, PAGE_READWRITE, UnmapViewOfFile, VirtualAlloc,
+            VirtualFree, VirtualQuery,
+        };
+        let part = 4 * BLOCK;
+        let protection = |at: usize| {
+            // SAFETY: plain data filled in by the query.
+            let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+            // SAFETY: a valid out pointer of the right size.
+            unsafe { VirtualQuery(at as *const _, &mut info, size_of_val(&info)) };
+            info.Protect
+        };
+        let blocks = |set: &PageBits, first: usize| {
+            let mut out = Vec::new();
+            set.for_each_in_range(first, first + 12, |b| out.push(b - first));
+            out
+        };
+        // SAFETY: memory of this test's own, given back below.
+        unsafe {
+            let mapping =
+                CreateFileMappingW(INVALID_HANDLE_VALUE, std::ptr::null(), PAGE_READWRITE, 0, part as u32, std::ptr::null());
+            assert!(!mapping.is_null());
+            // An address with room for all three: found by reserving it, then
+            // given back and taken again piece by piece (another thread may
+            // take it in between, so a few tries).
+            let mut placed = None;
+            for _ in 0..64 {
+                let base = VirtualAlloc(std::ptr::null(), 3 * part, MEM_RESERVE, PAGE_READWRITE) as usize;
+                assert_ne!(base, 0);
+                VirtualFree(base as *mut _, 0, MEM_RELEASE);
+                let view = MapViewOfFileEx(mapping, FILE_MAP_ALL_ACCESS, 0, 0, part, base as *const _);
+                if view.Value.is_null() {
+                    continue;
+                }
+                let other = VirtualAlloc((base + part) as *const _, part, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+                let hole = VirtualAlloc((base + 2 * part) as *const _, part, MEM_RESERVE, PAGE_READWRITE);
+                if !other.is_null() && !hole.is_null() {
+                    placed = Some(base);
+                    break;
+                }
+                if !other.is_null() {
+                    VirtualFree(other, 0, MEM_RELEASE);
+                }
+                if !hole.is_null() {
+                    VirtualFree(hole, 0, MEM_RELEASE);
+                }
+                UnmapViewOfFile(view);
+            }
+            let base = placed.expect("a view with two allocations right behind it");
+            let first = base / BLOCK;
+            assert_eq!(
+                pieces(first, first + 12),
+                [(first, first + 4, Piece::View), (first + 4, first + 8, Piece::Other), (first + 8, first + 12, Piece::Hole)]
+            );
+
+            let mut g = empty_guards();
+            protect_on(&mut g, first, first + 12, true);
+            assert_eq!(blocks(&g.protected, first), [0, 1, 2, 3]);
+            assert_eq!(blocks(&g.clean, first), [0, 1, 2, 3]);
+            assert_eq!(blocks(&g.absent, first), [8, 9, 10, 11]);
+            assert_eq!(protection(base), PAGE_READONLY);
+            assert_eq!(protection(base + part), PAGE_READWRITE);
+            // Still written like any memory of its owner's.
+            ((base + part) as *mut u8).write_volatile(1);
+
+            // A view the runtime told of: taken as it is, not asked about.
+            crate::titleviews::title_memory_view(base, part, mapping as usize, 0);
+            let mut g = empty_guards();
+            protect_on(&mut g, first, first + 4, true);
+            assert_eq!(blocks(&g.protected, first), [0, 1, 2, 3]);
+            crate::titleviews::views_gone(base, part);
+
+            // Off Wine nothing is asked first.
+            let mut g = empty_guards();
+            protect_on(&mut g, first, first + 12, false);
+            assert_eq!(blocks(&g.protected, first), [0, 1, 2, 3, 4, 5, 6, 7]);
+            assert_eq!(blocks(&g.clean, first), [0, 1, 2, 3, 4, 5, 6, 7]);
+            assert_eq!(blocks(&g.absent, first), [8, 9, 10, 11]);
+            assert_eq!(protection(base + part), PAGE_READONLY);
+
+            UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: base as *mut _ });
+            VirtualFree((base + part) as *mut _, 0, MEM_RELEASE);
+            VirtualFree((base + 2 * part) as *mut _, 0, MEM_RELEASE);
+            CloseHandle(mapping);
         }
     }
 
