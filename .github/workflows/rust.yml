@@ -48,6 +48,7 @@ jobs:
 
           rustc --version
           cargo --version
+          cargo add dunce -p larp-hle --build
 
           rustup target add x86_64-pc-windows-msvc
 
