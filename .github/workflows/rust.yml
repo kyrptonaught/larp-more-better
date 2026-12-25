@@ -1,0 +1,185 @@
+on: [ push ]
+
+env:
+  CARGO_TERM_COLOR: always
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Windows Release Build (Proton/Wine)
+    runs-on: windows-2025
+
+    steps:
+      # --------------------------------------------------
+      # Checkout
+      # --------------------------------------------------
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Show build information
+        shell: pwsh
+        run: |
+          Write-Host "Commit:"
+          git rev-parse HEAD
+
+          Write-Host "Branch:"
+          git branch --show-current
+
+          Write-Host "Repository:"
+          git remote get-url origin
+
+      # --------------------------------------------------
+      # Rust toolchain
+      # --------------------------------------------------
+      - name: Install Rust toolchain
+        shell: pwsh
+        run: |
+          rustup show active-toolchain
+          if ($LASTEXITCODE -ne 0) {
+            rustup toolchain install
+            if ($LASTEXITCODE -ne 0) {
+              throw "Rust toolchain installation failed"
+            }
+          }
+
+          rustc --version
+          cargo --version
+
+          rustup target add x86_64-pc-windows-msvc
+
+      # --------------------------------------------------
+      # MSVC environment
+      # --------------------------------------------------
+      - name: Configure MSVC
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Verify C/C++ compiler
+        shell: pwsh
+        run: |
+          where.exe cl
+          where.exe clang
+
+          cl.exe 2>&1 | Select-Object -First 3
+
+      # --------------------------------------------------
+      # Cargo cache
+      # --------------------------------------------------
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: windows-msvc-release
+
+      # --------------------------------------------------
+      # DirectX Shader Compiler
+      # --------------------------------------------------
+      - name: Install DXC
+        shell: pwsh
+        run: |
+          $kits = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\bin'
+
+          $dxc = Get-ChildItem -Path $kits -Directory |
+            Where-Object {
+              $_.Name -match '^\d+\.\d+\.\d+\.\d+$' -and
+              (Test-Path (Join-Path $_.FullName 'x64\dxc.exe'))
+            } |
+            Sort-Object { [version]$_.Name } -Descending |
+            Select-Object -First 1
+
+          if (-not $dxc) {
+            throw "DXC was not found in the Windows SDK"
+          }
+
+          $dxcPath = Join-Path $dxc.FullName 'x64\dxc.exe'
+
+          "DXC=$dxcPath" | Out-File `
+            -FilePath $env:GITHUB_ENV `
+            -Append `
+            -Encoding utf8
+
+          & $dxcPath --version
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "DXC verification failed"
+          }
+
+      # --------------------------------------------------
+      # Build diagnostics
+      # --------------------------------------------------
+      - name: Check native Opus sources
+        shell: pwsh
+        run: |
+          $opus = "third-party/opus-1.5.2"
+
+          $headers = @(
+            "$opus/celt/cpu_support.h",
+            "$opus/celt/x86/x86cpu.h"
+          )
+
+          foreach ($header in $headers) {
+            if (-not (Test-Path $header)) {
+              throw "Missing Opus header: $header"
+            }
+
+            Write-Host "Found: $header"
+          }
+
+      # --------------------------------------------------
+      # Build
+      # --------------------------------------------------
+      - name: Build release
+        shell: pwsh
+        run: |
+          cargo build --release --locked -p larp -vv 2>&1 |
+            Tee-Object -FilePath build.log
+
+          if ($LASTEXITCODE -ne 0) {
+            Write-Host "::error::Cargo build failed"
+            exit 1
+          }
+
+      # --------------------------------------------------
+      # Verify artifacts
+      # --------------------------------------------------
+      - name: Verify build output
+        shell: pwsh
+        run: |
+          $exe = "target/release/larp.exe"
+
+          if (-not (Test-Path $exe)) {
+            Write-Host "Release directory contents:"
+            Get-ChildItem target/release -Recurse |
+              Select-Object FullName
+
+            throw "Expected executable not found: $exe"
+          }
+
+          Get-Item $exe |
+            Format-List Name, Length, LastWriteTime
+
+      # --------------------------------------------------
+      # Upload executable
+      # --------------------------------------------------
+      - name: Upload Windows executable
+        uses: actions/upload-artifact@v7
+        with:
+          name: larp-windows-proton-${{ github.sha }}
+          path: target/release/larp.exe
+          if-no-files-found: error
+          compression-level: 6
+
+      # --------------------------------------------------
+      # Upload build logs on failure
+      # --------------------------------------------------
+      - name: Upload build log
+        if: always() && failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: build-logs-${{ github.sha }}
+          path: build.log
+          if-no-files-found: ignore
