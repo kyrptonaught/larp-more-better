@@ -1439,19 +1439,21 @@ fn by_card() -> Option<&'static str> {
         return why;
     }
     let asked = share_asked();
+    let raw = crate::rrraw::requested() && crate::dlss::effective_upscaler() == crate::dlss::DLSS_RR;
+    let threshold = || share_under(crate::host::on_wine(), raw, spill_dedicated());
     // The look at the system is taken only when nothing above it decides.
     let budget = if asked.is_none() && !crate::host::is_uma_if_ready() {
         // This can create the host at raw-title arm time, when UMA was not
         // yet known. Check the selected device again before using its budget.
         figures().map(|f| f.budget).or_else(|| {
             let cap = ASKED.load(Relaxed);
-            (cap != 0 && cap < share_under(crate::host::on_wine())).then_some(cap)
+            (cap != 0 && cap < threshold()).then_some(cap)
         })
     } else {
         None
     };
     let uma = asked.is_none() && crate::host::is_uma_if_ready();
-    let decision = share_decision(asked, uma, budget, crate::host::on_wine())?;
+    let decision = share_decision(asked, uma, budget, threshold())?;
     *DECIDED.get_or_init(|| {
         match decision.source {
             ShareSource::Override => tracing::info!(
@@ -1462,7 +1464,7 @@ fn by_card() -> Option<&'static str> {
                 tracing::info!("alias pool: host memory sharing on (UMA host); LARP_ALIAS_SHARE=0 turns it off");
             }
             ShareSource::Budget { budget, threshold } => tracing::info!(
-                "alias pool: host memory sharing {} (card budget {} MB, threshold {} MB, wine {}){};                  LARP_ALIAS_SHARE=1 or 0 sets it",
+                "alias pool: host memory sharing {} (card budget {} MB, threshold {} MB, wine {}, raw reflections {raw}){};                  LARP_ALIAS_SHARE=1 or 0 sets it",
                 if decision.share { "on" } else { "off" },
                 budget >> 20,
                 threshold >> 20,
@@ -1575,7 +1577,7 @@ struct ShareDecision {
     source: ShareSource,
 }
 
-fn share_decision(asked: Option<bool>, uma: bool, budget: Option<u64>, wine: bool) -> Option<ShareDecision> {
+fn share_decision(asked: Option<bool>, uma: bool, budget: Option<u64>, threshold: u64) -> Option<ShareDecision> {
     if let Some(share) = asked {
         return Some(ShareDecision { share, source: ShareSource::Override });
     }
@@ -1583,7 +1585,6 @@ fn share_decision(asked: Option<bool>, uma: bool, budget: Option<u64>, wine: boo
         return Some(ShareDecision { share: true, source: ShareSource::Uma });
     }
     let budget = budget?;
-    let threshold = share_under(wine);
     Some(ShareDecision { share: budget < threshold, source: ShareSource::Budget { budget, threshold } })
 }
 
@@ -1602,8 +1603,15 @@ fn parse_alias_share_override(value: Option<&std::ffi::OsStr>) -> Option<bool> {
 const SHARE_UNDER: u64 = 10 << 30;
 
 /// The budget under which the alias pool's host copies share memory under
-/// Wine ([`share_pool`]). A 16 GB card's budget is under this line and shares.
+/// Wine ([`share_pool`]). A 16 GB card's budget is under this line and shares,
+/// unless raw reflections were asked for ([`RAW_OWN_FROM`]).
 const SHARE_UNDER_WINE: u64 = 16 << 30;
+
+/// The dedicated memory from which raw reflections with Ray Reconstruction
+/// take the native line under Wine too: a 16 GB card's. They are refused on a
+/// shared pool. Smaller cards keep sharing: under Wine nothing shares by need
+/// later to give them the memory back.
+const RAW_OWN_FROM: u64 = 15 << 30;
 
 /// The percentage of the budget past which the members of the alias pool
 /// share memory on a constrained native Windows card ([`shares_by_need`]).
@@ -1614,8 +1622,10 @@ const SHARE_OVER: u64 = 20;
 /// cards are at or above it.
 const SHARE_BY_NEED_UNDER: u64 = 16 << 30;
 
-fn share_under(wine: bool) -> u64 {
-    if wine { SHARE_UNDER_WINE } else { SHARE_UNDER }
+/// The budget line for this card (`raw`: raw reflections asked for, with Ray
+/// Reconstruction the upscaler in use).
+fn share_under(wine: bool, raw: bool, dedicated: u64) -> u64 {
+    if wine && !(raw && dedicated >= RAW_OWN_FROM) { SHARE_UNDER_WINE } else { SHARE_UNDER }
 }
 
 // What was given up and what went past the target, since the last line.
@@ -1728,7 +1738,7 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
 mod share_tests {
     use std::ffi::OsStr;
 
-    use super::{ShareNeed, parse_alias_share_override, share_decision, shares_by_need};
+    use super::{SHARE_UNDER, SHARE_UNDER_WINE, ShareNeed, parse_alias_share_override, share_decision, share_under, shares_by_need};
 
     #[test]
     fn raw_title_mode_keeps_own_memory_over_the_size_line() {
@@ -1801,7 +1811,8 @@ mod share_tests {
     fn a_sharing_decision_gives_its_reason_in_words() {
         let gib = |n: u64| n << 30;
         let why = |asked, uma, budget, wine| {
-            share_decision(asked, uma, budget, wine).filter(|d| d.share).map(|d| d.source.why())
+            let threshold = share_under(wine, false, gib(16));
+            share_decision(asked, uma, budget, threshold).filter(|d| d.share).map(|d| d.source.why())
         };
         assert_eq!(why(Some(true), false, None, false), Some("LARP_ALIAS_SHARE"));
         assert_eq!(why(None, true, None, false), Some("the card's memory is the system's"));
@@ -1809,6 +1820,49 @@ mod share_tests {
         assert_eq!(why(None, false, Some(gib(12)), true), Some("the card's budget is under 16 GB"));
         assert_eq!(why(None, false, Some(gib(12)), false), None);
         assert_eq!(why(Some(false), true, Some(gib(8)), true), None);
+    }
+
+    #[test]
+    fn raw_reflections_take_the_native_line_under_wine_on_a_16_gb_card() {
+        let mib = |n: u64| n << 20;
+        assert_eq!(share_under(true, true, mib(16_303)), SHARE_UNDER);
+        // Not asked for, or a smaller card: as before.
+        assert_eq!(share_under(true, false, mib(16_303)), SHARE_UNDER_WINE);
+        assert_eq!(share_under(true, true, mib(12_227)), SHARE_UNDER_WINE);
+        assert_eq!(share_under(true, true, 0), SHARE_UNDER_WINE);
+        // Native Windows has one line, whatever is asked.
+        for raw in [false, true] {
+            for dedicated in [0, mib(8_192), mib(12_227), mib(16_303), mib(24_564)] {
+                assert_eq!(share_under(false, raw, dedicated), SHARE_UNDER);
+            }
+        }
+    }
+
+    #[test]
+    fn raw_reflections_without_ray_reconstruction_share_as_before() {
+        use super::{isolated_gpu_test_env, share_pool, use_test_card};
+        isolated_gpu_test_env(
+            concat!(module_path!(), "::raw_reflections_without_ray_reconstruction_share_as_before"),
+            None,
+            &[("LARP_ALIAS_SHARE", None), ("LARP_UMA", Some("0")), ("LARP_RR_RAW", Some("1"))],
+            || {
+                use_test_card([16_303 << 20, 14_500 << 20, 0]);
+                assert!(crate::rrraw::requested());
+                assert_ne!(crate::dlss::effective_upscaler(), crate::dlss::DLSS_RR);
+                assert_eq!(share_pool(), crate::host::on_wine());
+            },
+        );
+    }
+
+    #[test]
+    fn raw_reflections_leave_the_override_uma_and_a_small_budget_first() {
+        let mib = |n: u64| n << 20;
+        let line = share_under(true, true, mib(16_303));
+        let shares = |asked, uma, budget| share_decision(asked, uma, Some(budget), line).map(|d| d.share);
+        assert_eq!(shares(None, false, mib(11_400)), Some(false));
+        assert_eq!(shares(None, false, mib(10_239)), Some(true));
+        assert_eq!(shares(Some(true), false, mib(15_000)), Some(true));
+        assert_eq!(shares(None, true, mib(15_000)), Some(true));
     }
 
     #[test]
