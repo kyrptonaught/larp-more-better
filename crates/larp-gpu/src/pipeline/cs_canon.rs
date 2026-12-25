@@ -1059,6 +1059,10 @@ mod tests {
 
         let seeded = super::super::samplers::seed_samplers(false);
         let mut made = seeded.clone();
+        let places_in = |made: &mut Vec<_>, samplers: &[StaticSampler]| {
+            use super::super::samplers::{Method, places_in};
+            places_in(Method::RootSignature, made, seeded.len(), samplers, |_| {})
+        };
         let title_linear = [b"sampler places".as_slice(), &1u32.to_le_bytes()].concat();
         let fields: [(&str, fn(&mut StaticSampler, f32)); 3] = [
             ("MipLODBias", |s, v| s.mip_lod_bias = v),
@@ -1071,8 +1075,8 @@ mod tests {
             set(&mut neg, -0.0);
             let pos = canonical_static_samplers(&[pos], false);
             let neg = canonical_static_samplers(&[neg], false);
-            let (pos_name, pos_own) = super::super::samplers::places_in(&mut made, seeded.len(), &pos, |_| {});
-            let (neg_name, neg_own) = super::super::samplers::places_in(&mut made, seeded.len(), &neg, |_| {});
+            let (pos_name, pos_own) = places_in(&mut made, &pos);
+            let (neg_name, neg_own) = places_in(&mut made, &neg);
             assert_eq!(neg_name, pos_name, "{field}");
             assert_eq!(neg_own, pos_own, "{field}");
             if field != "MaxLOD" {

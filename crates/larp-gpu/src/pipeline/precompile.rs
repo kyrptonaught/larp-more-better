@@ -277,11 +277,18 @@ fn identity_from(build: &[u8; 32], shader_replace: &[u8; 32], hdr_enabled: bool)
 }
 
 fn identity() -> [u8; 32] {
-    identity_from(
+    let identity = identity_from(
         crate::shader_cache::build(),
         &crate::shader_replace::identity(),
         crate::hdr::hdr_enabled(),
-    )
+    );
+    with_sampler_order(identity, super::samplers::identity_under_wine())
+}
+
+/// `identity` for pipelines whose blobs are named by a sampler order that
+/// their names took later than this identity was first recorded.
+fn with_sampler_order(identity: [u8; 32], order: Option<&[u8]>) -> [u8; 32] {
+    order.map_or(identity, |order| *blake3::Hasher::new().update(&identity).update(order).finalize().as_bytes())
 }
 
 fn writable_scope(scope: &Path) -> Result<larp_pipeline::PackfileStore, String> {
@@ -843,5 +850,8 @@ mod tests {
         assert_ne!(sdr, hdr, "HDR precompile markers must carry the HDR salt");
         assert_eq!(sdr, identity_from(&build, &replace, false));
         assert_eq!(hdr, identity_from(&build, &replace, true));
+        // Where names take no sampler order, what was made before stays made.
+        assert_eq!(with_sampler_order(sdr, None), sdr);
+        assert_ne!(with_sampler_order(sdr, Some(b"title places")), sdr);
     }
 }
