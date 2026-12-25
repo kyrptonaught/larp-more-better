@@ -136,13 +136,7 @@ jobs:
       - name: Build release
         shell: pwsh
         run: |
-          cargo build --release --locked -p larp -vv 2>&1 |
-            Tee-Object -FilePath build.log
-
-          if ($LASTEXITCODE -ne 0) {
-            Write-Host "::error::Cargo build failed"
-            exit 1
-          }
+          cargo build --release --locked -p larp
 
       # --------------------------------------------------
       # Verify artifacts
