@@ -880,8 +880,47 @@ fn lazy_commit_on() -> bool {
     })
 }
 
-fn reserve_section(pool: bool, lazy_commit: bool, inplace_needs_whole: bool) -> bool {
-    pool || (lazy_commit && !inplace_needs_whole)
+/// How the section behind an allocation of physical pages is made.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SectionMode {
+    /// `SEC_COMMIT`: every page committed by the system at creation.
+    CommitUpfront,
+    /// `SEC_RESERVE`: pages committed as their views are mapped (`commit`).
+    ReserveLazy,
+    /// `SEC_RESERVE`, then every page committed at once ([`commit_whole`]).
+    ReserveThenCommitWhole,
+}
+
+fn section_mode(pool: bool, lazy_commit: bool, inplace_needs_whole: bool, on_wine: bool) -> SectionMode {
+    if pool {
+        SectionMode::ReserveLazy
+    } else if on_wine {
+        SectionMode::ReserveThenCommitWhole
+    } else if lazy_commit && !inplace_needs_whole {
+        SectionMode::ReserveLazy
+    } else {
+        SectionMode::CommitUpfront
+    }
+}
+
+/// Commits every page of the reserved section `section` of `size` bytes,
+/// through a view of all of it that is taken away again. Whether it did.
+fn commit_whole(section: HANDLE, size: usize) -> bool {
+    // SAFETY: a view of our own section, where the system finds room; nothing
+    // else knows its address before it is gone again.
+    unsafe {
+        let process = GetCurrentProcess();
+        let view = MapViewOfFile3(section, process, std::ptr::null(), 0, size, 0, PAGE_READWRITE, std::ptr::null_mut(), 0);
+        if view.Value.is_null() {
+            return false;
+        }
+        let done = !VirtualAlloc(view.Value, size, MEM_COMMIT, PAGE_READWRITE).is_null();
+        // Not to lose the error of a failed commit.
+        let error = GetLastError();
+        UnmapViewOfFile2(process, view, 0);
+        SetLastError(error);
+        done
+    }
 }
 
 /// `count` is in and out (pages wanted, pages given); all or nothing here.
@@ -902,6 +941,14 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     // sections commit as their views are mapped (`commit`). In-place GPU
     // access needs the whole section committed. Windows charges that at
     // creation, so fall back to committing views if the host denies it.
+    //
+    // Under Wine the section is a sparse file, free until touched, and is
+    // made reserved, then committed whole. Wine maps a view of a section made
+    // committed in two steps: the placeholder's own empty memory is opened to
+    // reads and writes, then the section is mapped over it. A title thread in
+    // that moment reads zeros or loses a write, with no fault to wait on, and
+    // views in use are mapped again all the time ([`lift`]). A view of a
+    // reserved section stays closed until the section is there.
     let make = |kind| {
         // SAFETY: plain section creation.
         unsafe {
@@ -916,19 +963,21 @@ pub extern "system" fn XMemAllocatePhysicalPages(
         }
     };
     let pool = n == ALIAS_POOL_PAGES.load(Ordering::Relaxed);
-    let used_sec_commit = !reserve_section(
+    let mode = section_mode(
         pool,
         lazy_commit_on(),
         larp_gpu::inplace::needs_whole_section(),
+        super::dstorage::on_wine(),
     );
-    if !pool && !used_sec_commit {
+    let used_sec_commit = mode == SectionMode::CommitUpfront;
+    if !pool && mode == SectionMode::ReserveLazy {
         static LOG_POLICY: std::sync::Once = std::sync::Once::new();
         LOG_POLICY.call_once(|| {
             tracing::info!("xmem: physical sections use lazy commit-on-map (LARP_XMEM_LAZY_COMMIT=1)");
         });
     }
     let mut handle = make(if used_sec_commit { SEC_COMMIT } else { SEC_RESERVE });
-    let whole = !pool && used_sec_commit && !handle.is_null();
+    let mut whole = used_sec_commit && !handle.is_null();
     if used_sec_commit && handle.is_null() {
         let error = std::io::Error::last_os_error();
         tracing::warn!(
@@ -937,6 +986,15 @@ pub extern "system" fn XMemAllocatePhysicalPages(
             "physical pages: a section could not be committed whole, made reserved with its pages committed as they are mapped"
         );
         handle = make(SEC_RESERVE);
+    }
+    if mode == SectionMode::ReserveThenCommitWhole && !handle.is_null() {
+        whole = commit_whole(handle, size);
+        if !whole {
+            // (The view of all of it needs as much free address space in one
+            // piece, which a section mapped page by page does not.)
+            let error = std::io::Error::last_os_error();
+            tracing::warn!(n, %error, "physical pages: a section was not committed whole, its pages are committed as they are mapped");
+        }
     }
     if handle.is_null() {
         let error = std::io::Error::last_os_error();
@@ -2032,18 +2090,172 @@ mod physical_page_tests {
 
     #[test]
     fn physical_section_commit_policy() {
-        for (pool, lazy_commit, inplace_needs_whole, reserve) in [
-            (false, false, false, false),
-            (false, false, true, false),
-            (false, true, false, true),
-            (false, true, true, false),
-            (true, false, false, true),
-            (true, false, true, true),
-            (true, true, false, true),
-            (true, true, true, true),
+        use SectionMode::{CommitUpfront as Upfront, ReserveLazy as Lazy, ReserveThenCommitWhole as Whole};
+        // The last two columns: native Windows, then Wine.
+        for (pool, lazy_commit, inplace_needs_whole, windows, wine) in [
+            (false, false, false, Upfront, Whole),
+            (false, false, true, Upfront, Whole),
+            (false, true, false, Lazy, Whole),
+            (false, true, true, Upfront, Whole),
+            (true, false, false, Lazy, Lazy),
+            (true, false, true, Lazy, Lazy),
+            (true, true, false, Lazy, Lazy),
+            (true, true, true, Lazy, Lazy),
         ] {
-            assert_eq!(reserve_section(pool, lazy_commit, inplace_needs_whole), reserve);
+            assert_eq!(section_mode(pool, lazy_commit, inplace_needs_whole, false), windows);
+            assert_eq!(section_mode(pool, lazy_commit, inplace_needs_whole, true), wine);
         }
+    }
+
+    const PAGES: usize = 16;
+
+    /// A placeholder of `PAGES` pages of the test's own.
+    fn placeholder() -> usize {
+        // SAFETY: a new reservation, placed by the system.
+        let base = unsafe {
+            VirtualAlloc2(
+                GetCurrentProcess(),
+                std::ptr::null(),
+                PAGES * PAGE,
+                MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
+                PAGE_NOACCESS,
+                std::ptr::null_mut(),
+                0,
+            )
+        } as usize;
+        assert_ne!(base, 0);
+        base
+    }
+
+    /// Unmaps everything over a [`placeholder`] and releases what is left.
+    fn release(base: usize, pages: &[usize]) {
+        assert_eq!(XMemMapPhysicalPages(base as *mut c_void, PAGES, std::ptr::null()) as usize, base);
+        physical().placeholders.forget(base, PAGES * PAGE);
+        let mut at = base;
+        while at < base + PAGES * PAGE {
+            let mut info = MEMORY_BASIC_INFORMATION::default();
+            // SAFETY: a query and release of the test's own placeholders.
+            unsafe {
+                assert_ne!(VirtualQueryEx(GetCurrentProcess(), at as *const c_void, &mut info, size_of::<MEMORY_BASIC_INFORMATION>()), 0);
+                assert_ne!(VirtualFree(at as *mut c_void, 0, MEM_RELEASE), 0);
+            }
+            at += info.RegionSize;
+        }
+        assert_eq!(XMemFreePhysicalPages(pages.len(), pages.as_ptr()), 1);
+    }
+
+    /// Pages mapped beside a view, and taken out of it again, make the
+    /// layer take the whole view away and map it again. On the console its
+    /// other pages never stop being mapped: a thread that uses them meanwhile
+    /// reads what is there and loses no write.
+    #[test]
+    fn pages_in_use_keep_their_bytes_while_their_view_is_mapped_again() {
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::{Acquire, Relaxed, Release}};
+        const ROUNDS: usize = 4000;
+        const MARK: u64 = 0x1111_2222_3333_4444;
+        let base = placeholder();
+        let mut count = PAGES;
+        let mut pages = [0usize; PAGES];
+        assert_eq!(XMemAllocatePhysicalPages(0, &mut count, pages.as_mut_ptr()), 1);
+        let last = base + (PAGES - 1) * PAGE;
+        assert_eq!(XMemMapPhysicalPages(base as *mut c_void, PAGES - 1, pages.as_ptr()) as usize, base);
+        // The first page counts, the others hold the mark.
+        let words = PAGE / size_of::<u64>();
+        for at in (base + PAGE..last).step_by(size_of::<u64>()) {
+            // SAFETY: a page mapped read-write above.
+            unsafe { (at as *mut u64).write_volatile(MARK) };
+        }
+        // SAFETY: as above.
+        unsafe { (base as *mut u64).write_volatile(0) };
+        let (done, wrong, lost) = (AtomicBool::new(false), AtomicU64::new(0), AtomicU64::new(0));
+        // How often each thread has looked: the two readers, then the writer.
+        let looked = [const { AtomicU64::new(0) }; 3];
+        let start = std::sync::Barrier::new(4);
+        std::thread::scope(|s| {
+            for (thread, looked) in looked[..2].iter().enumerate() {
+                let (done, wrong, start) = (&done, &wrong, &start);
+                s.spawn(move || {
+                    let mut i = thread * 977;
+                    start.wait();
+                    while !done.load(Acquire) {
+                        i = (i + 513) % ((PAGES - 2) * words);
+                        // SAFETY: a page of the title's that stays mapped, as it sees it.
+                        let read = unsafe { ((base + PAGE) as *const u64).add(i).read_volatile() };
+                        wrong.fetch_add(u64::from(read != MARK), Relaxed);
+                        looked.fetch_add(1, Relaxed);
+                    }
+                });
+            }
+            s.spawn(|| {
+                let counter = base as *mut u64;
+                // SAFETY: as above, and this thread alone uses the page.
+                let there = || unsafe { counter.read_volatile() };
+                let mut n = 0;
+                start.wait();
+                while !done.load(Acquire) {
+                    // Looked at before the next write, not right after its
+                    // own: there a read can see the write in memory that is
+                    // about to be replaced.
+                    lost.fetch_add(u64::from(there() != n), Relaxed);
+                    n += 1;
+                    // SAFETY: as for `there`.
+                    unsafe { counter.write_volatile(n) };
+                    looked[2].fetch_add(1, Relaxed);
+                }
+                lost.fetch_add(u64::from(there() != n), Relaxed);
+            });
+            let mut failed = false;
+            let mut remap = || {
+                failed |= XMemMapPhysicalPages(last as *mut c_void, 1, &pages[PAGES - 1]).is_null();
+                XMemMapPhysicalPages(last as *mut c_void, 1, std::ptr::null());
+            };
+            start.wait();
+            (0..ROUNDS / 2).for_each(|_| remap());
+            // From here on every thread has to look again before the end.
+            let halfway = looked.each_ref().map(|n| n.load(Relaxed));
+            let all_looked = || looked.iter().zip(halfway).all(|(now, then)| now.load(Relaxed) > then);
+            (0..ROUNDS / 2).for_each(|_| remap());
+            let limit = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            while !all_looked() && std::time::Instant::now() < limit {
+                remap();
+            }
+            let all_looked = all_looked();
+            done.store(true, Release);
+            assert!(all_looked, "a thread did not run during the rounds: {looked:?}");
+            assert!(!failed, "the page beside the view was not mapped");
+        });
+        assert_eq!((wrong.into_inner(), lost.into_inner()), (0, 0), "wrong reads, lost writes in {ROUNDS} rounds");
+        release(base, &pages);
+    }
+
+    /// Every page of an allocation is committed before a view shows it, on
+    /// Windows and under Wine, and can be made read-only and writable again
+    /// as the layer's guards do.
+    #[test]
+    fn mapped_physical_pages_are_committed_and_can_be_guarded() {
+        use windows_sys::Win32::System::Memory::{PAGE_READONLY, VirtualProtect};
+        let base = placeholder();
+        let mut count = PAGES;
+        let mut pages = [0usize; PAGES];
+        assert_eq!(XMemAllocatePhysicalPages(0, &mut count, pages.as_mut_ptr()), 1);
+        if super::super::dstorage::on_wine() {
+            // Committed whole at once, before any view.
+            assert!(physical().pages[&pages[0]].section.4);
+        }
+        assert_eq!(XMemMapPhysicalPages(base as *mut c_void, PAGES, pages.as_ptr()) as usize, base);
+        // SAFETY: a plain query of our own view, and changes of its protection.
+        unsafe {
+            let mut info = MEMORY_BASIC_INFORMATION::default();
+            VirtualQueryEx(GetCurrentProcess(), base as *const c_void, &mut info, size_of::<MEMORY_BASIC_INFORMATION>());
+            assert_eq!((info.State, info.Protect, info.RegionSize), (MEM_COMMIT, PAGE_READWRITE, PAGES * PAGE));
+            let mut old = 0;
+            assert_ne!(VirtualProtect(base as *const c_void, PAGE, PAGE_READONLY, &mut old), 0);
+            assert_eq!(old, PAGE_READWRITE);
+            assert_ne!(VirtualProtect(base as *const c_void, PAGE, PAGE_READWRITE, &mut old), 0);
+            assert_eq!(old, PAGE_READONLY);
+            (base as *mut u64).write_volatile(1);
+        }
+        release(base, &pages);
     }
 
     #[test]
@@ -2054,7 +2266,9 @@ mod physical_page_tests {
         assert_eq!(count, pages.len());
         let section = physical().pages[&pages[0]].section.clone();
         assert!(!section.5);
-        if reserve_section(false, lazy_commit_on(), larp_gpu::inplace::needs_whole_section()) {
+        let inplace = larp_gpu::inplace::needs_whole_section();
+        let mode = section_mode(false, lazy_commit_on(), inplace, super::super::dstorage::on_wine());
+        if mode == SectionMode::ReserveLazy {
             assert!(!section.4);
         }
         let initial_bits = section.1[0].load(Ordering::Acquire);

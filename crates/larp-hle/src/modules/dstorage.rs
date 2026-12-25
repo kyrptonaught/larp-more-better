@@ -313,7 +313,7 @@ static FACTORY_VTABLE: Methods<16> = Methods([
 
 // Files.
 
-fn on_wine() -> bool {
+pub(super) fn on_wine() -> bool {
     use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
     static WINE: OnceLock<bool> = OnceLock::new();
     *WINE.get_or_init(|| {
