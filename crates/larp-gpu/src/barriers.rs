@@ -4441,6 +4441,59 @@ pub(crate) fn sync_on(list: &ID3D12GraphicsCommandList) -> windows::core::Result
     Ok(())
 }
 
+/// The title dispatches a list records between two full barriers of
+/// [`before_dispatch`] on an NVIDIA card under Wine. Without them a long list
+/// of dispatches can lose the card (0x887A0005, at times with Xid 13
+/// `SKEDCHECK36_DEPENDENCE_COUNTER_UNDERFLOW`; seen with driver 620.85.02).
+const COMPUTE_RUN_NVIDIA_WINE: u32 = 64;
+
+/// The title dispatches of a list between two full barriers, 0 for no such
+/// barrier: `var` (`LARP_COMPUTE_RUN`) if it is a number, else
+/// [`COMPUTE_RUN_NVIDIA_WINE`] on an NVIDIA card under Wine and 0 elsewhere.
+fn compute_run_limit_from(var: Option<&str>, wine: bool, nvidia: bool) -> u32 {
+    var.and_then(|v| v.trim().parse().ok())
+        .unwrap_or(if wine && nvidia { COMPUTE_RUN_NVIDIA_WINE } else { 0 })
+}
+
+/// This host's [`compute_run_limit_from`]; asked once.
+fn compute_run_limit() -> u32 {
+    static LIMIT: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        let limit = compute_run_limit_from(
+            std::env::var("LARP_COMPUTE_RUN").ok().as_deref(),
+            crate::host::on_wine(),
+            crate::host::host().is_some_and(|h| h.is_discrete_nvidia()),
+        );
+        if limit != 0 {
+            tracing::info!("compute runs: a full barrier every {limit} dispatches of a list (LARP_COMPUTE_RUN; 0: none)");
+        }
+        limit
+    })
+}
+
+/// Counts a dispatch in `run`: whether `limit` of them (0: no limit) went
+/// before it since the last barrier, so that one is due.
+fn run_is_full(run: &std::sync::atomic::AtomicU32, limit: u32) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    if limit == 0 {
+        return false;
+    }
+    // One thread records a list at a time.
+    let before = run.load(Relaxed);
+    let full = before >= limit;
+    run.store(if full { 1 } else { before + 1 }, Relaxed);
+    full
+}
+
+/// Right before a title dispatch on `list`, direct or indirect: a full
+/// barrier ([`sync_wait`]) where the list has gone [`compute_run_limit`]
+/// dispatches without one of these. It only orders more than the title asked for.
+pub(crate) fn before_dispatch(list: &HostList) {
+    if run_is_full(&list.compute_run, compute_run_limit()) {
+        sync_wait(list);
+    }
+}
+
 /// What `crate::barriers` keeps of a host list's draws and barrier calls
 /// (`crate::host::HostList::barrier_marks`), for the list numbered `id`
 /// ([`HostList::id`]): taken anew when the number is not the list's now.
@@ -4958,6 +5011,44 @@ mod s3_fastclear_test;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn long_compute_runs_are_cut_on_nvidia_under_wine_only() {
+        assert_eq!(compute_run_limit_from(None, true, true), COMPUTE_RUN_NVIDIA_WINE);
+        for (wine, nvidia) in [(true, false), (false, true), (false, false)] {
+            assert_eq!(compute_run_limit_from(None, wine, nvidia), 0);
+            // The variable decides everywhere.
+            assert_eq!(compute_run_limit_from(Some(" 16 "), wine, nvidia), 16);
+        }
+        assert_eq!(compute_run_limit_from(Some("0"), true, true), 0);
+        // What is no number counts as unset.
+        assert_eq!(compute_run_limit_from(Some("on"), true, true), COMPUTE_RUN_NVIDIA_WINE);
+    }
+
+    #[test]
+    fn a_barrier_goes_before_the_dispatch_past_each_full_run() {
+        let run = std::sync::atomic::AtomicU32::new(0);
+        let due: Vec<u32> = (1..=10).filter(|_| run_is_full(&run, 4)).collect();
+        assert_eq!(due, [5, 9]);
+        let never = std::sync::atomic::AtomicU32::new(0);
+        assert!((0..1000).all(|_| !run_is_full(&never, 0)));
+    }
+
+    /// Both ways a title dispatch is recorded count it first. Reads the source:
+    /// recording one needs a device.
+    #[test]
+    fn title_dispatches_are_counted_before_they_are_recorded() {
+        let draw = include_str!("draw.rs").replace("\r\n", "\n");
+        for (name, command) in [("dispatch", ".Dispatch("), ("execute_indirect_with_rect_wave", ".ExecuteIndirect(")] {
+            let (_, tail) = draw.split_once(&format!(" fn {name}(")).unwrap();
+            let (body, _) = tail.split_once("\n    }\n").unwrap();
+            let (before, after) = body
+                .split_once("crate::barriers::before_dispatch(list);")
+                .unwrap_or_else(|| panic!("{name} does not count its dispatches"));
+            assert!(!before.contains(command), "{name} records before it counts");
+            assert!(after.contains(command), "{name} records nothing after it counts");
+        }
+    }
 
     #[test]
     fn promoted_alias_discard_keeps_metadata_initialization_and_restores_shader_layout() {

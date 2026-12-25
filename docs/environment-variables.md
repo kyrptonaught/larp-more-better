@@ -158,6 +158,7 @@ The bundled launchers clear unknown inherited `LARP_*` variables and keep allowl
 | `LARP_XMEM_LAZY_COMMIT` | `0`, `1` | `1` | Reserves section-backed memory and commits mapped views on demand. |
 | `LARP_DEEP_BARRIERS` | `0`, `1` | `1` | Narrows D3D12 Enhanced Barrier synchronization and access scopes. |
 | `LARP_RT_OWN_COMPACTION` | `0`, `1` | Auto by adapter | Enables compaction of owned ray-tracing acceleration structures. Auto enables it on NVIDIA and leaves it off on AMD. |
+| `LARP_COMPUTE_RUN` | `0` or a number of dispatches (restart required) | `64` on NVIDIA under Wine, `0` elsewhere | Records a full barrier before one of the title's compute dispatches once their command list has gone this many without one of these barriers. Without it, long runs of dispatches can lose an NVIDIA card (`0x887A0005`, at times with Xid 13 `SKEDCHECK36_DEPENDENCE_COUNTER_UNDERFLOW` in the kernel log). `0` turns it off. |
 | `LARP_CARD_CLOCK` | `0`, `1` | `0` | Enables GPU queue busy-time sampling for performance reports and the overlay. |
 | `LARP_CORES` | `fast`, `free`, `title`, `spread`, `tiers` | `fast` | CPU placement policy. `tiers` opts into three-tier placement on hybrid CPUs. |
 | `LARP_FRAME_PACING` | `cap`, `smooth`, `static` | `cap` | `smooth` adapts the interval to recent frame times. `static` targets a fixed interval. `cap` uses the existing frame cap. |

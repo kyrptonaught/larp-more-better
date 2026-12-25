@@ -3304,6 +3304,9 @@ pub(crate) struct HostList {
     texture_writes: std::sync::atomic::AtomicU64,
     /// Monotonic epoch bumped on title barriers/copies/dispatches (NOT `ClampAfter`).
     indirect_epoch: std::sync::atomic::AtomicU64,
+    /// Title dispatches recorded since the list opened or since the last
+    /// barrier of [`crate::barriers::before_dispatch`].
+    pub(crate) compute_run: std::sync::atomic::AtomicU32,
     /// The list that runs just before this one with the fills done on the
     /// card ([`fill_late`]), made when the list first has such fills:
     /// most lists never have one.
@@ -11201,6 +11204,7 @@ impl Host {
                 uses_changed: std::sync::atomic::AtomicU64::new(0),
                 texture_writes: std::sync::atomic::AtomicU64::new(0),
                 indirect_epoch: std::sync::atomic::AtomicU64::new(0),
+                compute_run: std::sync::atomic::AtomicU32::new(0),
                 prelude,
                 behind: OnceLock::new(),
                 leases: Mutex::new([lease, None, None]),
@@ -17523,6 +17527,7 @@ impl HostList {
         self.has_away.store(false, Ordering::Relaxed);
         self.has_gpu_work.store(false, Ordering::Relaxed);
         self.indirect_epoch.store(0, Ordering::Relaxed);
+        self.compute_run.store(0, Ordering::Relaxed);
         self.store_prov_compute_uav_clean.store(false, Ordering::Relaxed);
         self.has_pending_barriers.store(false, Ordering::Relaxed);
         self.has_deferred_gfx.store(false, Ordering::Relaxed);

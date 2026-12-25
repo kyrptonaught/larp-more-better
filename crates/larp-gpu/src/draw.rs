@@ -8604,6 +8604,7 @@ impl State {
         if gather.before {
             crate::barriers::sync_wait(list);
         }
+        crate::barriers::before_dispatch(list);
         crate::barriers::mark_dispatch(list, read_only, resource_free);
         if x > crate::indirect::PART && let Some((param, dword)) = p.group_base {
             // More than the host runs in one dimension: in parts.
@@ -14238,6 +14239,9 @@ impl State {
         let recorded = self.record_before(list, kind == DISPATCH, || {
             format!("indirect kind {kind} max {max} stride {stride} at {arguments:#x}{}", if parts.is_some() { " in parts" } else { "" })
         });
+        if kind == DISPATCH {
+            crate::barriers::before_dispatch(list);
+        }
         list.mark_work();
         let raw_gate = if kind == DISPATCH && crate::rrraw::armed() {
             counter.as_ref().zip(p.raw_program()).and_then(|((counter, address), program)| {
