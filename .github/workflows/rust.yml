@@ -167,7 +167,30 @@ jobs:
           path: target/release/larp.exe
           if-no-files-found: error
           compression-level: 6
+          
+      - name: Test launcher
+        working-directory: launcher
+        shell: pwsh
+        run: |
+          Remove-Item Env:RUSTFLAGS -ErrorAction SilentlyContinue
+          cargo test --locked --release
 
+      - name: Build launcher
+        working-directory: launcher
+        shell: pwsh
+        run: |
+          Remove-Item Env:RUSTFLAGS -ErrorAction SilentlyContinue
+
+          cargo build --locked --release `
+            --target x86_64-pc-windows-msvc `
+            -p larp-launcher
+
+      - name: Upload launcher
+        uses: actions/upload-artifact@v7
+        with:
+          name: larp-launcher-windows-${{ github.sha }}
+          path: launcher/target/x86_64-pc-windows-msvc/release/larp-launcher.exe
+          if-no-files-found: error
       # --------------------------------------------------
       # Upload build logs on failure
       # --------------------------------------------------
