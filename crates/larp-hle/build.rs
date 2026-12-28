@@ -390,7 +390,7 @@ fn build_opus(compiler: Compiler, out_dir: &Path) {
         .join("..")
         .join("third-party")
         .join("opus-1.5.2");
-    let root = root.canonicalize().unwrap_or(root);
+   let root = dunce::canonicalize(&root).unwrap_or(root);
     println!("cargo:rerun-if-changed={}", root.display());
     assert!(
         root.join("include").join("opus.h").exists(),
