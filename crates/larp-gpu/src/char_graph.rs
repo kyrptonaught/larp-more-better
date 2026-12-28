@@ -591,6 +591,10 @@ fn dispatch(list: &HostList, slot: usize) {
             commands.SetComputeRootUnorderedAccessView(5, result);
         }
     };
+    // A run of the list's compute dispatches is cut before it grows past its limit
+    // (`crate::barriers::before_dispatch`, NVIDIA under Wine).
+    let n = work.len() as u32;
+    crate::barriers::before_dispatches(list, n);
     compute_uav(list);
     list.foreign(|| {
         unsafe {
@@ -602,6 +606,7 @@ fn dispatch(list: &HostList, slot: usize) {
             unsafe { list.list().Dispatch(1, 1, 1) };
         }
     });
+    crate::barriers::before_dispatches(list, n);
     compute_uav(list);
     list.foreign(|| {
         unsafe { list.list().SetPipelineState(&pipelines.wide) };

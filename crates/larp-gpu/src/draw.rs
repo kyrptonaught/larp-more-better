@@ -8992,6 +8992,7 @@ impl State {
         if gather.before {
             crate::barriers::sync_wait(list);
         }
+        crate::barriers::before_dispatch(list);
         let window_cull = p.stages.first().is_some_and(|s| s.shader.hash == WINDOW_CULL);
         if window_cull {
             crate::barriers::prepare_window_cull(list);
@@ -14670,6 +14671,9 @@ impl State {
         let recorded = self.record_before(list, kind == DISPATCH, || {
             format!("indirect kind {kind} max {max} stride {stride} at {arguments:#x}{}", if parts.is_some() { " in parts" } else { "" })
         });
+        if kind == DISPATCH {
+            crate::barriers::before_dispatch(list);
+        }
         let window_cull = kind == DISPATCH && p.stages.first().is_some_and(|s| s.shader.hash == WINDOW_CULL);
         if window_cull {
             crate::barriers::prepare_window_cull(list);
