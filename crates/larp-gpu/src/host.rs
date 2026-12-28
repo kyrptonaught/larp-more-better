@@ -24101,6 +24101,7 @@ impl Meter {
             crate::pager::line(frames);
             crate::mips::line(frames);
             crate::slotfree::line(frames);
+            crate::texevents::view_age_line();
             #[cfg(feature = "diagnostics")]
             crate::shows::line();
             #[cfg(feature = "diagnostics")]
@@ -24190,9 +24191,11 @@ impl PgoResetGate {
 fn pgo_reset_after_compile_enabled() -> bool {
     static ARMED: OnceLock<bool> = OnceLock::new();
     *ARMED.get_or_init(|| {
+        // On by default in a training build (`LARP_PGO_DIR` at compile time): the profile then
+        // leaves out the startup and shader compile, as the release profiles do.
         std::env::var_os("LARP_PGO_RESET_AFTER_COMPILE")
             .and_then(|v| v.to_str().map(|s| s.trim() == "1"))
-            .unwrap_or(false)
+            .unwrap_or(option_env!("LARP_PGO_DIR").is_some())
     })
 }
 

@@ -3753,6 +3753,7 @@ impl HostHeap {
                     found.take(),
                     &mut paging,
                     batch.as_deref_mut().and_then(|b| b.cache.as_mut()),
+                    true,
                 );
                 match (&event, making) {
                     // No entry for it yet: the slot reads null and is not
@@ -6444,7 +6445,7 @@ fn make_into(
         }
         View::Placed(unordered, resource, desc) => {
             if crate::texevents::takes(view) {
-                let (kept, _) = make_event_found(at, crate::texevents::lookup(view), paging, None)?;
+                let (kept, _) = make_event_found(at, crate::texevents::lookup(view), paging, None, false)?;
                 sink.keep_owned(kept);
                 return Some((0, None));
             }
@@ -6482,11 +6483,14 @@ fn make_into(
     }
 }
 
+/// A placed texture's view of the registry written into `at`: `judged`, a title slot's making,
+/// judged by `crate::texevents::hold`; else a view made in a list's own slot.
 fn make_event_found(
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
     found: Result<(std::sync::Arc<crate::texevents::Hosted>, [u32; 10]), crate::texevents::Miss>,
     paging: &mut PagingAttempt,
     cache: Option<&mut SrvCache>,
+    judged: bool,
 ) -> Option<(Kept, std::sync::Arc<crate::texevents::Hosted>)> {
     let host = host()?;
     let (hosted, words) = match found {
@@ -6556,9 +6560,100 @@ fn make_event_found(
     if !written {
         return None;
     }
+    // The view's age at this write (`crate::texevents::view_age`): a view
+    // first made here is noted now. A title slot's is counted by its age
+    // (lists already on the card read the slot); a view first made in a
+    // list's own slot is counted apart (only lists recorded after this
+    // read that slot, `super::stage`).
+    if crate::texevents::view_age_watched() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let (started, finished) = (crate::host::started(), crate::host::finished());
+        // (A view made after a note that none would be, which the same
+        // checks above rule out, is noted as made now and counted young.)
+        let stamp = match hosted.view_note(&words) {
+            Some(crate::texevents::ViewNote::Made(stamp)) => Some(stamp),
+            Some(crate::texevents::ViewNote::NoView) | None => None,
+        };
+        if stamp.is_none() {
+            hosted.view_noted(&words, crate::texevents::ViewNote::Made(started));
+        }
+        if judged {
+            let age = if finished >= started {
+                2
+            } else if stamp.is_some_and(|s| finished >= s) {
+                0
+            } else {
+                1
+            };
+            crate::texevents::VIEW_AGES[age].fetch_add(1, Relaxed);
+        } else if stamp.is_none() {
+            crate::texevents::VIEWS_BY_LISTS.fetch_add(1, Relaxed);
+        }
+    }
     crate::shows::wrote(at, Some(texture), "as a view of a placed texture");
     Some((Some(texture.clone()), hosted))
 }
+
+/// The host view a slot's record of `hosted` with the view `words` is made
+/// of ([`make_event_found`]), made now in a slot of a heap no list reads,
+/// if it was not made yet (`crate::texevents::view_age`): the host keeps a
+/// texture's views by description, so the slot's write later finds this
+/// one. Noted with the number of the last submission started; words that
+/// slot's write makes no view of (the same checks) are noted so
+/// (`crate::texevents::ViewNote::NoView`), and checked again at every
+/// call: a view made of them after all is noted as made then. Left without
+/// a note only if the view could not be made here: a title slot then waits
+/// and this is tried again (`crate::texevents::hold`). `by`: who asks, if
+/// the texture is made now. (Ported from larpcity/larp#5655.)
+pub(crate) fn preview(hosted: &crate::texevents::Hosted, words: &[u32; 10], by: crate::texevents::Maker) {
+    struct Scratch(ID3D12DescriptorHeap);
+    // SAFETY: D3D12 heaps are free-threaded; the slot is written under the lock.
+    unsafe impl Send for Scratch {}
+    static SCRATCH: std::sync::Mutex<Option<Scratch>> = std::sync::Mutex::new(None);
+    use crate::texevents::ViewNote;
+    if matches!(hosted.view_note(words), Some(ViewNote::Made(_))) {
+        return;
+    }
+    let Some(host) = host() else { return };
+    let Some(texture) = hosted.texture(by) else {
+        hosted.view_noted(words, ViewNote::NoView);
+        return;
+    };
+    let mut desc = srv_desc(words);
+    // SAFETY: a live texture.
+    let shape = unsafe { texture.GetDesc() };
+    if !fits(&shape, Some(&mut desc.Format), false, &[]) || !in_texture_desc(&shape, &view_words(&desc), 4, false) {
+        hosted.view_noted(words, ViewNote::NoView);
+        return;
+    }
+    let mut scratch = SCRATCH.lock().unwrap_or_else(|e| e.into_inner());
+    if matches!(hosted.view_note(words), Some(ViewNote::Made(_))) {
+        return;
+    }
+    if scratch.is_none() {
+        // SAFETY: a plain heap of one view, not shader visible.
+        let heap: windows::core::Result<ID3D12DescriptorHeap> = unsafe {
+            host.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                NumDescriptors: 1,
+                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+                NodeMask: 0,
+            })
+        };
+        let Ok(heap) = heap else { return };
+        *scratch = Some(Scratch(heap));
+    }
+    let Some(Scratch(heap)) = scratch.as_ref() else { return };
+    // SAFETY: a live texture and the scratch heap's one slot, under its lock.
+    unsafe {
+        host.device.CreateShaderResourceView(texture, Some(&desc), heap.GetCPUDescriptorHandleForHeapStart());
+    }
+    hosted.view_noted(words, ViewNote::Made(crate::host::started()));
+    PREVIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Views made ahead by [`preview`].
+pub(crate) static PREVIEWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 const BATCH_SRVS: u32 = 256;
 
