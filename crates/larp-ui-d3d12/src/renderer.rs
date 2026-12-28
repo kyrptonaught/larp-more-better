@@ -642,12 +642,11 @@ struct TenBit {
     rtv: ID3D12DescriptorHeap,
     scene: ID3D12Resource,
     output: ID3D12Resource,
-    pass: ResolvePass,
     bounds: [D3D12_BOX; crate::ring::SLOTS],
 }
 
 impl TenBit {
-    fn new(gpu: &Gpu, spec: OutputSpec) -> Result<Self> {
+    fn new(gpu: &Gpu, spec: OutputSpec, pass: &ResolvePass) -> Result<Self> {
         let texture = |format, flags, rest| {
             committed(
                 &gpu.device,
@@ -668,7 +667,6 @@ impl TenBit {
             D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
             St::Unordered,
         )?;
-        let pass = ResolvePass::new(gpu)?;
         pass.bind(
             gpu,
             &ResolveViews {
@@ -682,7 +680,6 @@ impl TenBit {
             rtv,
             scene,
             output,
-            pass,
             bounds: [D3D12_BOX::default(); crate::ring::SLOTS],
         })
     }
@@ -733,6 +730,7 @@ impl TenBit {
     fn record(
         &self,
         r: &UiRenderer,
+        pass: &ResolvePass,
         list: &ID3D12GraphicsCommandList,
         frame: &crate::frame::Frame,
         target: &ExternalTarget,
@@ -784,7 +782,7 @@ impl TenBit {
             compute_bound: false,
             graphics_bound: false,
         };
-        let pass = TargetPass {
+        let target_pass = TargetPass {
             width: target.width,
             height: target.height,
             initial: St::RenderTarget,
@@ -792,7 +790,7 @@ impl TenBit {
             source: FrameSource::ScratchCopy,
             output_scale: 1.0,
         };
-        let draws = record(frame, &BlurPlan::default(), pass, r.params, &mut exec);
+        let draws = record(frame, &BlurPlan::default(), target_pass, r.params, &mut exec);
         commands += exec.commands;
         commands += move_target(state(St::CopySource));
         unsafe {
@@ -815,7 +813,7 @@ impl TenBit {
                 state(St::ComputeRead),
             )]);
         }
-        self.pass.record(
+        pass.record(
             list,
             &ResolveConstants {
                 mode: r.mode.id(),
@@ -867,6 +865,7 @@ pub struct UiRenderer {
     glass: [ID3D12Resource; 3],
     scratch: Option<Scratch>,
     ten: Option<TenBit>,
+    resolve_pass: Option<ResolvePass>,
     atlas: ID3D12Resource,
     atlas_state: D3D12_RESOURCE_STATES,
     views: Views,
@@ -875,10 +874,70 @@ pub struct UiRenderer {
     pending_target_srv: Option<usize>,
     fence: ID3D12Fence,
     retention: Retention<Box<dyn Any>>,
+    retain_heaps_on_drop: bool,
+}
+
+const NVIDIA_VENDOR_ID: u32 = 0x10de;
+
+struct RetainedHeaps(Vec<ID3D12DescriptorHeap>);
+// SAFETY: D3D12 descriptor heaps are free-threaded COM objects kept alive until process exit
+// under Wine on NVIDIA GPUs.
+unsafe impl Send for RetainedHeaps {}
+static RETAINED_WINE_HEAPS: std::sync::Mutex<RetainedHeaps> =
+    std::sync::Mutex::new(RetainedHeaps(Vec::new()));
+
+fn on_wine() -> bool {
+    static WINE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *WINE.get_or_init(|| {
+        use windows::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+        use windows::core::s;
+        // SAFETY: plain lookups in ntdll, always loaded.
+        unsafe {
+            GetModuleHandleA(s!("ntdll.dll"))
+                .ok()
+                .and_then(|ntdll| GetProcAddress(ntdll, s!("wine_get_version")))
+                .is_some()
+        }
+    })
+}
+
+/// DXVK can report an NVIDIA GPU as AMD (`dxgi.hideNvidiaGpu`) but keeps the real adapter name.
+fn effective_vendor(vendor: u32, description: &[u16]) -> Option<u32> {
+    if String::from_utf16_lossy(description).to_ascii_uppercase().contains("NVIDIA") {
+        return Some(NVIDIA_VENDOR_ID);
+    }
+    (vendor != 0).then_some(vendor)
+}
+
+fn device_adapter_vendor(device: &ID3D12Device) -> Option<u32> {
+    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter1, IDXGIFactory4};
+    // SAFETY: plain LUID query on live device and DXGI lookup by LUID.
+    let luid = unsafe { device.GetAdapterLuid() };
+    let factory: IDXGIFactory4 = unsafe { CreateDXGIFactory1() }.ok()?;
+    let adapter: IDXGIAdapter1 = unsafe { factory.EnumAdapterByLuid(luid) }.ok()?;
+    let desc = unsafe { adapter.GetDesc1() }.ok()?;
+    effective_vendor(desc.VendorId, &desc.Description)
+}
+
+/// Retain shader-visible descriptor heaps on drop only under Wine on NVIDIA
+/// GPUs (`0x10de` or an adapter named NVIDIA) or when the adapter vendor
+/// cannot be identified (fail closed).
+const fn should_retain_heaps_on_drop(wine: bool, vendor: Option<u32>) -> bool {
+    wine && matches!(vendor, None | Some(0 | NVIDIA_VENDOR_ID))
 }
 
 impl Drop for UiRenderer {
     fn drop(&mut self) {
+        if self.retain_heaps_on_drop {
+            // Under Wine/vkd3d-proton with VK_EXT_descriptor_heap on NVIDIA,
+            // destroying a previously bound shader-visible descriptor heap can
+            // trigger Xid 31 (FAULT_PTE) on the next queue submission.
+            RETAINED_WINE_HEAPS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .0
+                .extend(self.shader_visible_heaps());
+        }
         let completed = unsafe { self.fence.GetCompletedValue() };
         match self.core.drop_disposition(completed) {
             Disposition::Free => {}
@@ -999,6 +1058,15 @@ impl UiRenderer {
                 );
             }
             let glass = Self::glass_textures(&device, &views, spec.width, spec.height)?;
+            let wine = on_wine();
+            let retain_heaps_on_drop = should_retain_heaps_on_drop(
+                wine,
+                if wine {
+                    device_adapter_vendor(&device)
+                } else {
+                    None
+                },
+            );
             Ok(Self {
                 core: FrameCore::new(spec),
                 params,
@@ -1014,6 +1082,7 @@ impl UiRenderer {
                 glass,
                 scratch: None,
                 ten: None,
+                resolve_pass: None,
                 atlas,
                 atlas_state: D3D12_RESOURCE_STATE_COPY_DEST,
                 views,
@@ -1022,6 +1091,7 @@ impl UiRenderer {
                 pending_target_srv: None,
                 fence: gpu.fence.clone(),
                 retention: gpu.retention(),
+                retain_heaps_on_drop,
             })
         }
     }
@@ -1093,9 +1163,19 @@ impl UiRenderer {
                 self.scratch.as_ref().map(|s| s.res.clone()),
                 self.atlas.clone(),
                 self.ten.clone(),
+                self.resolve_pass.clone(),
             ),
             (self.views.heap.clone(), self.views.cpu_uavs.clone()),
         ))
+    }
+
+    fn shader_visible_heaps(&self) -> Vec<ID3D12DescriptorHeap> {
+        let mut heaps = Vec::with_capacity(2);
+        heaps.push(self.views.heap.clone());
+        if let Some(pass) = &self.resolve_pass {
+            heaps.push(pass.heap.clone());
+        }
+        heaps
     }
 
     pub fn spec(&self) -> OutputSpec {
@@ -1134,7 +1214,14 @@ impl UiRenderer {
         if rtv_format == TEN_BIT {
             if self.ten.is_none() {
                 gpu.idle()?;
-                let ten = TenBit::new(gpu, self.core.spec())?;
+                let pass = match self.resolve_pass.as_ref() {
+                    Some(pass) => pass,
+                    None => {
+                        let pass = ResolvePass::new(gpu)?;
+                        self.resolve_pass.insert(pass)
+                    }
+                };
+                let ten = TenBit::new(gpu, self.core.spec(), pass)?;
                 self.core.forget_shown();
                 self.scratch = None;
                 self.ten = Some(ten);
@@ -1280,7 +1367,7 @@ impl UiRenderer {
                 .ten
                 .as_ref()
                 .unwrap()
-                .record(self, list, &frame, target);
+                .record(self, self.resolve_pass.as_ref().unwrap(), list, &frame, target);
             return Ok(Recorded {
                 commands,
                 draws,
@@ -1975,10 +2062,14 @@ mod engine_queue_tests {
         d.renderer.submitted(fence).unwrap();
         assert_timeout(gpu.wait(fence), is_timeout);
         gpu.retire_after(fence, (shot, d.target));
+        let retained_extra = u32::from(d.renderer.retain_heaps_on_drop);
         drop(d.renderer);
         gpu.reclaim();
         assert_eq!(witnesses.iter().map(refs).collect::<Vec<_>>(), live);
-        assert_eq!((refs(&heap), refs(&pso)), live_heap);
+        assert_eq!(
+            (refs(&heap), refs(&pso)),
+            (live_heap.0 + retained_extra, live_heap.1)
+        );
         assert_eq!(gpu.retired(), 2);
         assert_timeout(gpu.idle(), is_timeout);
         assert_eq!(witnesses.iter().map(refs).collect::<Vec<_>>(), live);
@@ -1991,7 +2082,7 @@ mod engine_queue_tests {
         assert_eq!(witnesses.iter().map(refs).collect::<Vec<_>>(), freed);
         assert_eq!(
             (refs(&heap), refs(&pso)),
-            (live_heap.0 - 1, live_heap.1 - 1)
+            (live_heap.0 - 1 + retained_extra, live_heap.1 - 1)
         );
         unsafe { engine.device.GetDeviceRemovedReason() }.unwrap();
     }
@@ -2259,5 +2350,146 @@ mod engine_queue_tests {
         read_texture(&mut gpu, &dst, state, &mut back).unwrap();
         assert_eq!(back, second);
         assert_eq!(gpu.retired(), 0);
+    }
+
+    #[test]
+    fn should_retain_heaps_on_drop_only_on_wine_nvidia_or_unknown() {
+        assert!(!should_retain_heaps_on_drop(false, Some(NVIDIA_VENDOR_ID)));
+        assert!(!should_retain_heaps_on_drop(false, None));
+        assert!(should_retain_heaps_on_drop(true, Some(NVIDIA_VENDOR_ID)));
+        assert!(should_retain_heaps_on_drop(true, None));
+        assert!(should_retain_heaps_on_drop(true, Some(0)));
+        assert!(!should_retain_heaps_on_drop(true, Some(0x1002))); // AMD
+        assert!(!should_retain_heaps_on_drop(true, Some(0x8086))); // Intel
+    }
+
+    #[test]
+    fn effective_vendor_sees_nvidia_behind_a_dxvk_amd_vendor_id() {
+        let desc_utf16 = |name: &str| {
+            let mut buf = [0u16; 128];
+            for (dst, src) in buf.iter_mut().zip(name.encode_utf16()) {
+                *dst = src;
+            }
+            buf
+        };
+        assert_eq!(effective_vendor(0x1002, &desc_utf16("NVIDIA GeForce RTX 4070 Ti")), Some(NVIDIA_VENDOR_ID));
+        assert_eq!(effective_vendor(NVIDIA_VENDOR_ID, &desc_utf16("NVIDIA GeForce RTX 4070 Ti")), Some(NVIDIA_VENDOR_ID));
+        assert_eq!(effective_vendor(0x1002, &desc_utf16("AMD Radeon RX 7900 XTX")), Some(0x1002));
+        assert_eq!(effective_vendor(0x8086, &desc_utf16("Intel(R) Arc A770")), Some(0x8086));
+        assert_eq!(effective_vendor(0, &desc_utf16("")), None);
+    }
+
+    #[test]
+    fn resolve_pass_reuses_shader_visible_heap_across_resize_and_format_switch() {
+        let _one = one_device_test_at_a_time();
+        let (_engine, mut gpu) = shared_engine();
+        let spec = OutputSpec::new(128, 64, 1);
+        let mut renderer =
+            UiRenderer::new(&mut gpu, spec, UiParams::default(), OutputMode::SdrUnorm).unwrap();
+        assert_eq!(renderer.shader_visible_heaps().len(), 1);
+        let views_heap = renderer.shader_visible_heaps()[0].clone();
+
+        renderer.prepare_target(&mut gpu, TEN_BIT).unwrap();
+        let heaps_ten = renderer.shader_visible_heaps();
+        assert_eq!(heaps_ten.len(), 2);
+        assert_eq!(heaps_ten[0], views_heap);
+        let resolve_heap = heaps_ten[1].clone();
+
+        renderer.resize(&mut gpu, 256, 128).unwrap();
+        let heaps_resized = renderer.shader_visible_heaps();
+        assert_eq!(heaps_resized.len(), 2);
+        assert_eq!(heaps_resized[0], views_heap);
+        assert_eq!(heaps_resized[1], resolve_heap);
+
+        renderer
+            .prepare_target(&mut gpu, OffscreenFormat::Srgb8.rtv())
+            .unwrap();
+        assert_eq!(renderer.shader_visible_heaps().len(), 2);
+        renderer.prepare_target(&mut gpu, TEN_BIT).unwrap();
+        let heaps_back = renderer.shader_visible_heaps();
+        assert_eq!(heaps_back.len(), 2);
+        assert_eq!(heaps_back[1], resolve_heap);
+    }
+
+    #[test]
+    fn dropping_and_recreating_renderer_after_resize_and_submit_stays_healthy() {
+        let _one = one_device_test_at_a_time();
+        let (engine, mut gpu) = shared_engine();
+        let retained_before = RETAINED_WINE_HEAPS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .0
+            .len();
+
+        let (views_heap, resolve_heap, live_views, live_resolve, expected_retain) = {
+            let mut d = drawn_hud(&mut gpu);
+            let mask = d.packet.slot_mask();
+            let (shot, rec) = record(&gpu, &mut d, mask);
+            assert!(rec.draws > 0);
+            let fence = gpu.execute(&shot.list).unwrap();
+            d.renderer.submitted(fence).unwrap();
+            gpu.wait(fence).unwrap();
+
+            let spec = d.renderer.resize(&mut gpu, 640, 360).unwrap();
+            d.renderer.prepare_target(&mut gpu, TEN_BIT).unwrap();
+            let rgb10 = Offscreen::new(&gpu, spec.width, spec.height, OffscreenFormat::Rgb10)
+                .unwrap();
+            build(
+                Scene::IngameQuicksheetHud,
+                &mut d.packet,
+                &mut d.text,
+                spec,
+                2,
+                &SceneState::default(),
+            )
+            .unwrap();
+            d.renderer.upload_atlas(&mut gpu, d.text.atlas()).unwrap();
+            d.target = rgb10;
+            let mask = d.packet.slot_mask();
+            let (shot, rec) = record(&gpu, &mut d, mask);
+            assert!(rec.draws > 0);
+            let fence = gpu.execute(&shot.list).unwrap();
+            d.renderer.submitted(fence).unwrap();
+            gpu.wait(fence).unwrap();
+
+            let heaps = d.renderer.shader_visible_heaps();
+            assert_eq!(heaps.len(), 2);
+            let views_heap = heaps[0].clone();
+            let resolve_heap = heaps[1].clone();
+            drop(heaps);
+            let expected_retain = d.renderer.retain_heaps_on_drop;
+            let live_views = refs(&views_heap);
+            let live_resolve = refs(&resolve_heap);
+            drop(d);
+            (views_heap, resolve_heap, live_views, live_resolve, expected_retain)
+        };
+        gpu.idle().unwrap();
+
+        let retained_after = RETAINED_WINE_HEAPS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .0
+            .len();
+        if expected_retain {
+            assert_eq!(retained_after, retained_before + 2);
+            assert_eq!(refs(&views_heap), live_views);
+            assert_eq!(refs(&resolve_heap), live_resolve);
+        } else {
+            assert_eq!(retained_after, retained_before);
+            assert_eq!(refs(&views_heap), live_views - 1);
+            assert_eq!(refs(&resolve_heap), live_resolve - 1);
+        }
+
+        // Subsequent submission on the same device/queue after dropping the
+        // first renderer must succeed without device removal (Xid 31 on Wine).
+        let mut next = drawn_hud(&mut gpu);
+        let mask = next.packet.slot_mask();
+        let (shot, rec) = record(&gpu, &mut next, mask);
+        assert!(rec.draws > 0);
+        let fence = gpu.execute(&shot.list).unwrap();
+        next.renderer.submitted(fence).unwrap();
+        gpu.wait(fence).unwrap();
+        gpu.idle().unwrap();
+        unsafe { engine.device.GetDeviceRemovedReason() }.unwrap();
     }
 }
