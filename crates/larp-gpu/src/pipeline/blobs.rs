@@ -475,7 +475,7 @@ const NO_DEFAULT_HEAP_ROBUSTNESS: &str = "no_default_heap_robustness";
 const DESCRIPTOR_HEAP_ROBUSTNESS: &str = "descriptor_heap_robustness";
 
 fn parse_no_heap_robustness(value: Option<&str>) -> bool {
-    !matches!(value.map(str::trim), Some("0" | "off" | "false" | "no"))
+    value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
 }
 
 fn merged_vkd3d_config(current: &str, want_app_cache: bool, want_no_heap_robustness: bool) -> Option<String> {
@@ -502,8 +502,11 @@ fn merged_vkd3d_config(current: &str, want_app_cache: bool, want_no_heap_robustn
 
 /// Called before the host device is made: under Wine (vkd3d-proton), configures
 /// `VKD3D_CONFIG` for application pipeline-library caching (when pipelines are
-/// kept on disk) and `no_default_heap_robustness` (unless opted out via
-/// `LARP_VKD3D_NO_HEAP_ROBUSTNESS=0` or explicit `descriptor_heap_robustness`).
+/// kept on disk), and optionally adds `no_default_heap_robustness` only when
+/// explicitly requested via `LARP_VKD3D_NO_HEAP_ROBUSTNESS=1` (unless
+/// `descriptor_heap_robustness` is already set). Keeping vkd3d-proton's default
+/// descriptor-heap robustness avoids NVIDIA `Xid 13` SM warp MMU faults under
+/// Wine/Proton.
 ///
 /// vkd3d-proton reads `VKD3D_CONFIG` once, when the first
 /// device is made, from this process's environment.
@@ -2042,10 +2045,19 @@ mod vkd3d_config_tests {
             merged_vkd3d_config("descriptor_heap_robustness", false, true),
             None
         );
-        assert!(parse_no_heap_robustness(None));
-        assert!(parse_no_heap_robustness(Some("1")));
+        assert_eq!(
+            merged_vkd3d_config("", true, false).as_deref(),
+            Some("pipeline_library_app_cache")
+        );
+        assert_eq!(merged_vkd3d_config("", false, false), None);
+        assert!(!parse_no_heap_robustness(None));
+        assert!(!parse_no_heap_robustness(Some("")));
         assert!(!parse_no_heap_robustness(Some("0")));
         assert!(!parse_no_heap_robustness(Some("off")));
+        assert!(parse_no_heap_robustness(Some("1")));
+        assert!(parse_no_heap_robustness(Some("on")));
+        assert!(parse_no_heap_robustness(Some("true")));
+        assert!(parse_no_heap_robustness(Some("YES")));
     }
 }
 
